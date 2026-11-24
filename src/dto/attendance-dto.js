@@ -1,27 +1,16 @@
-class AttendanceStudentDto {
-    constructor({
-        student_id,
-        status
-    }) {
-        this.student_id = student_id;
-        this.status = status;
-    }
-}
-
 class AttendanceDto {
     constructor({
+        id,
         course_id,
-        teacher_id,
         date,
-        attendances = []
+        user_id,
+        status
     }) {
         this.id = id || `ATTE_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
         this.course_id = course_id;
-        this.teacher_id = teacher_id;
         this.date = date;
-        this.attendances = attendances.map(
-            attendance => new AttendanceStudentDto(attendance)
-        );
+        this.user_id = user_id;
+        this.status = status;
     }
 }
 

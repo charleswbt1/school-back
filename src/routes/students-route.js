@@ -196,6 +196,7 @@ router.get('/data', authenticateToken, async (req, res) => {
                 const user = await Repository.getById(entity.user_id, 'users');
                 return {
                     id: entity.id,
+                    user_id: entity.user_id,
                     curp: user?.curp,
                     name: user?.first_name + ' ' + user?.last_name + ' ' + user?.second_last_name,
                     course_name: entity.course_name,

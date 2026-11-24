@@ -1,5 +1,6 @@
 class ChatMessageDto {
     constructor({
+        id,
         conversation_id,
         sender_id,
         sender_name,

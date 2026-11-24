@@ -8,190 +8,234 @@ class Repository {
     }
 
     async getById(id, collectionName) {
-        const ref = this
-            .getCollection(collectionName)
-            .doc(id);
-        const doc = await ref.get();
-        if (!doc.exists) {
-            return null;
+        try {
+            const ref = this
+                .getCollection(collectionName)
+                .doc(id);
+            const doc = await ref.get();
+            if (!doc.exists) {
+                return null;
+            }
+            return {
+                id: doc.id,
+                ...doc.data()
+            };
+        } catch (error) {
+            console.error(`Error getting ${collectionName} ${id}:`, error);
+            throw new Error(`Error al obtener ${collectionName} ${id}: ${error.message}`);
         }
-        return {
-            id: doc.id,
-            ...doc.data()
-        };
     }
 
     async query(collectionName, filters = [], orderBy = null, limit = null) {
-        let ref = this.getCollection(collectionName);
+        try {
+            let ref = this.getCollection(collectionName);
 
-        for (const [field, op, value] of filters) {
-            ref = ref.where(field, op, value);
-        }
-        if (orderBy) {
-            ref = ref.orderBy(orderBy.field, orderBy.direction || 'asc');
-        }
-        if (limit) {
-            ref = ref.limit(limit);
-        }
+            for (const [field, op, value] of filters) {
+                ref = ref.where(field, op, value);
+            }
+            if (orderBy) {
+                ref = ref.orderBy(orderBy.field, orderBy.direction || 'asc');
+            }
+            if (limit) {
+                ref = ref.limit(limit);
+            }
 
-        const snapshot = await ref.get();
-        return snapshot.docs.map(doc => ({
-            id: doc.id,
-            ...doc.data()
-        }));
+            const snapshot = await ref.get();
+            return snapshot.docs.map(doc => ({
+                id: doc.id,
+                ...doc.data()
+            }));
+        } catch (error) {
+            console.error(`Error querying ${collectionName}:`, error);
+            throw new Error(`Error al consultar ${collectionName}: ${error.message}`);
+        }
     }
 
     async create(data, collectionName, trace = null) {
-        const prefix = collectionName
-            .replace(/s$/, '')
-            .substring(0, 3)
-            .toUpperCase();
-        const cleanData = this.removeUndefined(data);
-        const newData = {
-            id: `${prefix}_${Date.now()}`,
-            state: 'active',
-            ...cleanData,
-            createdAt: new Date(),
-            updatedAt: new Date()
-        };
-        const docRef = this
-            .getCollection(collectionName)
-            .doc(newData.id);
-        await docRef.set(newData);
+        try {
+            const prefix = collectionName
+                .replace(/s$/, '')
+                .substring(0, 3)
+                .toUpperCase();
+            const cleanData = this.removeUndefined(data);
+            const newData = {
+                id: `${prefix}_${Date.now()}`,
+                state: 'active',
+                ...cleanData,
+                createdAt: new Date(),
+                updatedAt: new Date()
+            };
+            const docRef = this
+                .getCollection(collectionName)
+                .doc(newData.id);
+            await docRef.set(newData);
 
-        const newDoc = await docRef.get();
-        this.saveAudit(trace, collectionName, 'create', newDoc.id);
-        return {
-            id: newDoc.id,
-            ...newDoc.data()
-        };
+            const newDoc = await docRef.get();
+            this.saveAudit(trace, collectionName, 'create', newDoc.id);
+            return {
+                id: newDoc.id,
+                ...newDoc.data()
+            };
+        } catch (error) {
+            console.error(`Error creating ${collectionName}:`, error);
+            throw new Error(`Error al crear ${collectionName}: ${error.message}`);
+        }
     }
 
     async update(id, data, collectionName, trace = null) {
-        const ref = this
-            .getCollection(collectionName)
-            .doc(id);
-        const doc = await ref.get();
-        if (!doc.exists) {
-            throw new Error(`${collectionName} ${id} no encontrado`);
-        }
+        try {
+            const ref = this
+                .getCollection(collectionName)
+                .doc(id);
+            const doc = await ref.get();
+            if (!doc.exists) {
+                throw new Error(`${collectionName} ${id} no encontrado`);
+            }
 
-        const cleanData = this.removeUndefined(data);
-        await ref.update({
-            ...cleanData,
-            updatedAt: new Date()
-        });
-        const updatedDoc = await ref.get();
-        this.saveAudit(trace, collectionName, 'update', updatedDoc.id);
-        return {
-            id: updatedDoc.id,
-            ...updatedDoc.data()
-        };
+            const cleanData = this.removeUndefined(data);
+            await ref.update({
+                ...cleanData,
+                updatedAt: new Date()
+            });
+            const updatedDoc = await ref.get();
+            this.saveAudit(trace, collectionName, 'update', updatedDoc.id);
+            return {
+                id: updatedDoc.id,
+                ...updatedDoc.data()
+            };
+        } catch (error) {
+            console.error(`Error updating ${collectionName} ${id}:`, error);
+            throw new Error(`Error al actualizar ${collectionName} ${id}: ${error.message}`);
+        }
     }
 
     async delete(id, collectionName, trace = null) {
-        const ref = this
-            .getCollection(collectionName)
-            .doc(id);
-        const doc = await ref.get();
-        if (!doc.exists) {
-            throw new Error(`${collectionName} ${id} no encontrado`);
+        try {
+            const ref = this
+                .getCollection(collectionName)
+                .doc(id);
+            const doc = await ref.get();
+            if (!doc.exists) {
+                throw new Error(`${collectionName} ${id} no encontrado`);
+            }
+            await ref.delete();
+            this.saveAudit(trace, collectionName, 'delete', id);
+            return {
+                message: 'Eliminado exitosamente'
+            };
+        } catch (error) {
+            console.error(`Error deleting ${collectionName} ${id}:`, error);
+            throw new Error(`Error al eliminar ${collectionName} ${id}: ${error.message}`);
         }
-        await ref.delete();
-        this.saveAudit(trace, collectionName, 'delete', id);
-        return {
-            message: 'Eliminado exitosamente'
-        };
     }
 
     async softDelete(id, collectionName, trace = null) {
-        const ref = this
-            .getCollection(collectionName)
-            .doc(id);
-        const doc = await ref.get();
-        if (!doc.exists) {
-            throw new Error(`${collectionName} ${id} no encontrado`);
+        try {
+            const ref = this
+                .getCollection(collectionName)
+                .doc(id);
+            const doc = await ref.get();
+            if (!doc.exists) {
+                throw new Error(`${collectionName} ${id} no encontrado`);
+            }
+            await ref.update({ state: 'inactive' });
+            this.saveAudit(trace, collectionName, 'softDelete', id);
+            return {
+                message: 'Eliminado exitosamente'
+            };
+        } catch (error) {
+            console.error(`Error soft deleting ${collectionName} ${id}:`, error);
+            throw new Error(`Error al eliminar ${collectionName} ${id}: ${error.message}`);
         }
-        await ref.update({ state: 'inactive' });
-        this.saveAudit(trace, collectionName, 'softDelete', id);
-        return {
-            message: 'Eliminado exitosamente'
-        };
     }
 
     async validUnique(key, value) {
-        const ref = this.getCollection('users')
-            .where(key, '==', value)
-            .limit(1);
-        const snapshot = await ref.get();
-        return {
-            item: key,
-            valid: snapshot.empty,
-            message: snapshot.empty ? `${key} es disponible` : `${key} ya está en uso`
-        };
+        try {
+            const ref = this.getCollection('users')
+                .where(key, '==', value)
+                .limit(1);
+            const snapshot = await ref.get();
+            return {
+                item: key,
+                valid: snapshot.empty,
+                message: snapshot.empty ? `${key} es disponible` : `${key} ya está en uso`
+            };
+        } catch (error) {
+            console.error(`Error validating unique ${key}:`, error);
+            throw new Error(`Error al validar ${key}: ${error.message}`);
+        }
     }
 
     removeUndefined(obj) {
-        if (Array.isArray(obj)) {
-            return obj.map(item => this.removeUndefined(item));
-        }
+        try {
+            if (Array.isArray(obj)) {
+                return obj.map(item => this.removeUndefined(item));
+            }
 
-        if (
-            obj instanceof Date ||
-            obj instanceof admin.firestore.Timestamp ||
-            obj instanceof admin.firestore.GeoPoint ||
-            obj instanceof admin.firestore.DocumentReference
-        ) {
+            if (
+                obj instanceof Date ||
+                obj instanceof admin.firestore.Timestamp ||
+                obj instanceof admin.firestore.GeoPoint ||
+                obj instanceof admin.firestore.DocumentReference
+            ) {
+                return obj;
+            }
+
+            if (obj && typeof obj === 'object') {
+                return Object.fromEntries(
+                    Object.entries(obj)
+                        .filter(([, value]) => value !== undefined)
+                        .map(([key, value]) => [
+                            key,
+                            this.removeUndefined(value)
+                        ])
+                );
+            }
+
             return obj;
+        } catch (error) {
+            console.error('Error removing undefined values:', error);
+            throw new Error(`Error al eliminar valores indefinidos: ${error.message}`);
         }
-
-        if (obj && typeof obj === 'object') {
-            return Object.fromEntries(
-                Object.entries(obj)
-                    .filter(([, value]) => value !== undefined)
-                    .map(([key, value]) => [
-                        key,
-                        this.removeUndefined(value)
-                    ])
-            );
-        }
-
-        return obj;
     }
 
     formatDates(data) {
-        if (data === null || data === undefined) {
+        try {
+            if (data === null || data === undefined) {
+                return data;
+            }
+
+            if (data instanceof Date) {
+                return data.toISOString();
+            }
+
+            if (typeof data.toDate === 'function') {
+                return data.toDate().toISOString();
+            }
+
+            if (Array.isArray(data)) {
+                return data.map(item => this.formatDates(item));
+            }
+
+            if (typeof data === 'object') {
+                return Object.fromEntries(
+                    Object.entries(data).map(([key, value]) => [
+                        key,
+                        this.formatDates(value)
+                    ])
+                );
+            }
+
             return data;
+        } catch (error) {
+            console.error('Error formatting dates:', error);
+            throw new Error(`Error al formatear fechas: ${error.message}`);
         }
-
-        if (data instanceof Date) {
-            return data.toISOString();
-        }
-
-        if (typeof data.toDate === 'function') {
-            return data.toDate().toISOString();
-        }
-
-        if (Array.isArray(data)) {
-            return data.map(item => this.formatDates(item));
-        }
-
-        if (typeof data === 'object') {
-            return Object.fromEntries(
-                Object.entries(data).map(([key, value]) => [
-                    key,
-                    this.formatDates(value)
-                ])
-            );
-        }
-
-        return data;
     }
 
     async saveAudit(trace, repositoryName, event, registerId) {
         try {
             if (!trace) { return; }
-
             const data = {
                 id: `AUD_${Date.now()}`,
                 team_id: trace.user.team_id,
