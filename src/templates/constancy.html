@@ -2,7 +2,6 @@
 <html lang="es">
 
 <head>
-
     <meta charset="UTF-8">
 
     <style>
@@ -11,33 +10,20 @@
             padding: 0;
             box-sizing: border-box;
         }
-
         body {
-
             font-family: "Times New Roman", serif;
             background: #e9e9e9;
-
         }
-
         .document {
-
             width: 754px;
             height: 1123px;
-
             margin: auto;
-
             background: white;
-
             position: relative;
-
             overflow: hidden;
-
         }
 
-        /*=============================
-MARCA DE AGUA
-=============================*/
-
+        /*=======MARCA DE AGUA==============*/
         .watermark {
             position: absolute;
             width: 690px;
@@ -48,77 +34,49 @@ MARCA DE AGUA
             z-index: 0;
         }
 
-        /*=============================
-ENCABEZADO
-=============================*/
-
+        /*==============ENCABEZADO==============*/
         .header {
-
             position: relative;
-
             z-index: 2;
-
         }
-
         .logo {
             position: absolute;
             left: 50%;
             transform: translateX(-50%);
             width: 90%;
         }
-
         .school {
-
             text-align: center;
-
         }
-
         .text-right {
-
+            margin-top: 180px;
             position: relative;
-
             font-size: 14px;
-
             text-align: right;
-
             margin-right: 30px;
-
         }
 
         /*==============TITULO=====================*/
-
         .title {
-
-            margin-top: 70px;
-
+            margin-top: 50px;
             text-align: center;
-
-            font-size: 28px;
-
+            font-size: 30px;
             font-weight: bold;
-
             letter-spacing: 2px;
-
         }
 
         /*=============CONTENIDO================*/
-
         .content {
             position: relative;
             z-index: 2;
-            margin-top: 60px;
+            margin-top: 50px;
             margin-left: 40px;
             margin-right: 40px;
         }
-
         .intro {
-
             font-size: 18px;
-
-            margin-bottom: 30px;
-
+            margin-bottom: 20px;
         }
-
         .paragraph {
             font-size: 18px;
             line-height: 1.4;
@@ -126,14 +84,13 @@ ENCABEZADO
             margin-bottom: 17px;
             text-indent: 20px;
         }
-
         .student {
             text-align: center;
-            font-size: 26px;
+            font-size: 28px;
             font-weight: bold;
-            margin: 25px 0;
+            margin: 30px 0;
             text-transform: uppercase;
-            letter-spacing: 1px;
+            letter-spacing: 2px;            
         }
 
         /*=========FIRMA===========*/
@@ -156,7 +113,7 @@ ENCABEZADO
         <div class="header">
             <img src="{{header}}" class="logo">
         </div>
-        <br><br><br><br><br><br><br><br><br><br><br>
+        
         <div class="text-right">
             <p>{{course}}</p>
         </div>
@@ -176,7 +133,6 @@ ENCABEZADO
                 con número de RVOE para la
                 <strong>{{course}}</strong>: {{rvoe}}
             </p>
-            <br>
             <p class="school">
                 Por medio de la presente HACE CONSTAR que, el (la) alumno (a):
             </p>
@@ -187,8 +143,8 @@ ENCABEZADO
                 Con número de matrícula
                 <strong>{{schoolId}}</strong>,
                 se encuentra inscrito(a) como estudiante regular en el programa educativo
-                <strong>{{course}}</strong> con duración de {{months}} meses,
-                que comprende el periodo de {{date_init}} - {{date_end}}.
+                <strong>{{course}}</strong>.
+                con duración de {{months}} meses, que comprende el periodo {{date_init}} - {{date_end}}.
             </p>
 
             <p class="paragraph">

@@ -14,6 +14,7 @@ class Repository {
                 .doc(id);
             const doc = await ref.get();
             if (!doc.exists) {
+                console.warn(`getById ${collectionName} ${id}: no existe`);
                 return null;
             }
             return {
@@ -42,12 +43,44 @@ class Repository {
 
             const snapshot = await ref.get();
             return snapshot.docs.map(doc => ({
-                id: doc.id,
-                ...doc.data()
+                ...doc.data(),
+                id: doc.id
             }));
         } catch (error) {
             console.error(`Error querying ${collectionName}:`, error);
             throw new Error(`Error al consultar ${collectionName}: ${error.message}`);
+        }
+    }
+
+    async queryInChunks(collectionName, field, values = [], filters = []) {
+        try {
+            const uniqueValues = [...new Set(values)].filter(
+                value => value !== null &&
+                    value !== undefined &&
+                    value !== ''
+            );
+            if (!uniqueValues.length) return [];
+
+            const chunks = [];
+            const chunkSize = 30;
+
+            for (let i = 0; i < uniqueValues.length; i += chunkSize) {
+                chunks.push(uniqueValues.slice(i, i + chunkSize));
+            }
+
+            const results = await Promise.all(
+                chunks.map(chunk =>
+                    this.query(collectionName, [
+                        [field, 'in', chunk],
+                        ...filters
+                    ])
+                )
+            );
+
+            return results.flat();
+        } catch (error) {
+            console.error(`Error querying chunks ${collectionName}:`, error);
+            throw new Error(`Error al consultar chunks ${collectionName}: ${error.message}`);
         }
     }
 
@@ -168,6 +201,10 @@ class Repository {
 
     removeUndefined(obj) {
         try {
+            if (typeof obj === 'string') {
+                return obj.trim();
+            }
+
             if (Array.isArray(obj)) {
                 return obj.map(item => this.removeUndefined(item));
             }
