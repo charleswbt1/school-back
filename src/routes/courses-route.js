@@ -101,6 +101,27 @@ router.patch('', authenticateToken, async (req, res) => {
         res.status(412).json({ message: 'Fallo al actualizar curso' });
     }
 });
+router.delete('', authenticateToken, async (req, res) => {
+    try {
+        if (req.user.role != 'coordinator') {
+            return res.status(409).json({ message: 'No tienes permiso para eliminar' });
+        }
+        const id = req.query.id;
+        const students = await Repository.query('students', [
+            ['course_id', '==', id]
+        ]);
+        if (students.length > 0) {
+            return res.status(409).json({ message: 'No se puede eliminar un curso que contiene estudiantes' });
+        }
+        await Repository.delete(
+            id, repositoryName, { user: req.user }
+        );
+        res.status(200).json({ message: 'Curso eliminado correctamente' });
+    } catch (error) {
+        console.error('courses patch', error);
+        res.status(412).json({ message: 'Fallo al eliminar curso' });
+    }
+});
 
 router.get('/availables', async (req, res) => {
     try {
