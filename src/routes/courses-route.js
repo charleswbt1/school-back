@@ -42,7 +42,11 @@ router.get('', authenticateToken, async (req, res) => {
     try {
         const userId = req.user.id;
         const role = req.user.role;
+        const id = req.query.id;
         const filters = [];
+        if (id) {
+            filters.push(['id', '==', id]);
+        }
         var entities = [];
         switch (role) {
             case 'counter':
@@ -203,6 +207,7 @@ router.get('/student', authenticateToken, async (req, res) => {
         const course = await Repository.getById(student.course_id, 'courses');
         const content = await Repository.getById(course.content_id, 'contents');
         const user = await Repository.getById(student.user_id, 'users');
+        const coordinator = await Repository.getById(course.coordinator_id, 'users');
 
         const payTotal = student.payments.reduce((total, payment) => total += Number(payment.amount), 0);
         const availableModules = Math.max(0, Math.floor((payTotal - 500) / 500));
@@ -214,7 +219,12 @@ router.get('/student', authenticateToken, async (req, res) => {
             content: content,
             name: `${user.first_name} ${user.last_name} ${user.second_last_name}`,
             email: user.email,
-            phone: user.phone
+            phone: user.phone,
+            contact: {
+                coordinator: {
+                    phone: coordinator.phone
+                }
+            }
         });
     } catch (error) {
         console.error('courses student', error);
