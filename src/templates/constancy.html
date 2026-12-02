@@ -10,10 +10,12 @@
             padding: 0;
             box-sizing: border-box;
         }
+
         body {
             font-family: "Times New Roman", serif;
             background: #e9e9e9;
         }
+
         .document {
             width: 754px;
             height: 1123px;
@@ -39,15 +41,18 @@
             position: relative;
             z-index: 2;
         }
+
         .logo {
             position: absolute;
             left: 50%;
             transform: translateX(-50%);
             width: 90%;
         }
+
         .school {
             text-align: center;
         }
+
         .text-right {
             margin-top: 180px;
             position: relative;
@@ -73,10 +78,12 @@
             margin-left: 40px;
             margin-right: 40px;
         }
+
         .intro {
             font-size: 18px;
             margin-bottom: 20px;
         }
+
         .paragraph {
             font-size: 18px;
             line-height: 1.4;
@@ -84,13 +91,14 @@
             margin-bottom: 17px;
             text-indent: 20px;
         }
+
         .student {
             text-align: center;
             font-size: 28px;
             font-weight: bold;
             margin: 30px 0;
             text-transform: uppercase;
-            letter-spacing: 2px;            
+            letter-spacing: 2px;
         }
 
         /*=========FIRMA===========*/
@@ -113,7 +121,7 @@
         <div class="header">
             <img src="{{header}}" class="logo">
         </div>
-        
+
         <div class="text-right">
             <p>{{course}}</p>
         </div>
@@ -124,7 +132,7 @@
 
         <div class="content">
             <div class="intro">
-                A QUIEN CORRESPONDA:
+                {{whom}}
             </div>
             <p class="paragraph">
                 El que suscribe Oficina de control escolar del
@@ -143,8 +151,8 @@
                 Con número de matrícula
                 <strong>{{schoolId}}</strong>,
                 se encuentra inscrito(a) como estudiante regular en el programa educativo
-                <strong>{{course}}</strong>.
-                con duración de {{months}} meses, que comprende el periodo {{date_init}} - {{date_end}}.
+                <strong>{{course}}</strong>. {{additional_text}}
+                Con duración de {{months}} meses, que comprende el periodo {{date_init}} - {{date_end}}.
             </p>
 
             <p class="paragraph">

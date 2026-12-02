@@ -67,7 +67,7 @@ router.delete('/', authenticateToken, async (req, res) => {
 });
 router.post('/pdf', authenticateToken, async (req, res) => {
     try {
-        const { student_id, type } = req.body;
+        const { student_id, type, whom, additional_text } = req.body;
         const student = await Repository.getById(student_id, 'students');
         const user = await Repository.getById(student.user_id, 'users');
         const course = await Repository.getById(student.course_id, 'courses');
@@ -109,7 +109,9 @@ router.post('/pdf', authenticateToken, async (req, res) => {
                 .replace('{{rvoe}}', course.rvoe)
                 .replace('{{months}}', course.number_quota)
                 .replace('{{date_init}}', course.date_init)
-                .replace('{{date_end}}', course.date_end);
+                .replace('{{date_end}}', course.date_end)
+                .replace('{{whom}}', whom)
+                .replace('{{additional_text}}', additional_text)
 
         }
 
