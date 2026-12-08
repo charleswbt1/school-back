@@ -52,8 +52,9 @@ router.get('', authenticateToken, async (req, res) => {
 router.patch('', authenticateToken, async (req, res) => {
     try {
         const id = req.query.id;
+        const request = new ContentDto(req.body);
         const entity = await Repository.update(
-            id, req.body, repositoryName, { user: req.user }
+            id, request, repositoryName, { user: req.user }
         );
         res.status(200).json(Utils.formatDates(entity));
     } catch (error) {
