@@ -154,73 +154,7 @@ router.get('/detail', async (req, res) => {
     }
 });
 
-router.get('/review', authenticateToken, async (req, res) => {
-    try {
-        const { year, month, team } = req.query;
-        const coordinators = await Repository.query('users', [
-            ['role', '==', 'coordinator'],
-            ['team_id', '==', req.user.team_id]
-        ]);
-        const review = await Promise.all(
-            coordinators.map(async coordinator => {
-                const courses = await Repository.query(repositoryName, [
-                    ['coordinator_id', '==', coordinator.id]
-                ]);
-                const students = await Repository.query('students', [
-                    ['coordinator_id', '==', coordinator.id]
-                ]);
-                const courseReview = courses.map(course => {
-                    let paymentStudents = 0;
-                    let titlePaymentStudents = 0;
-                    const courseStudents = students.filter(student => student.course_id === course.id);
-                    const amount = courseStudents.reduce((sum, student) => {
-                        const total = (student.payments || [])
-                            .filter(payment =>
-                                payment.year == year &&
-                                payment.month == month &&
-                                payment.type === 'cuota'
-                            )
-                            .reduce((s, payment) => s + (Number(payment.amount) || 0), 0);
-                        if (total > 0) {
-                            paymentStudents++;
-                        }
-                        return sum + total;
-                    }, 0);
 
-                    const titleAmount = courseStudents.reduce((sum, student) => {
-                        const total = (student.payments || [])
-                            .filter(payment => payment.type === 'titulo')
-                            .reduce((s, payment) => s + (Number(payment.amount) || 0), 0);
-                        if (total > 0) {
-                            titlePaymentStudents++;
-                        }
-                        return sum + total;
-                    }, 0);
-                    return {
-                        course_name: course.name,
-                        students: courseStudents.length,
-                        paymentStudents,
-                        amount,
-                        titlePaymentStudents,
-                        titleAmount,
-                        year: course.year,
-                        month: course.month
-                    };
-                });
-                return {
-                    coordinator_name: `${coordinator.first_name} ${coordinator.last_name} ${coordinator.second_last_name}`,
-                    courses: courseReview.filter(
-                        course => course.amount > 0 || course.titleAmount > 0
-                    )
-                };
-            })
-        );
-        res.status(200).json(review);
-    } catch (error) {
-        console.error('courses review', error);
-        res.status(412).json({ message: 'Fallo al consultar la revision' });
-    }
-});
 router.get('/student', authenticateToken, async (req, res) => {
     try {
         const studentId = req.query.student_id;
@@ -252,7 +186,6 @@ router.get('/student', authenticateToken, async (req, res) => {
         res.status(412).json({ message: 'Fallo al consultar el alumno' });
     }
 });
-
 router.patch('/change', authenticateToken, async (req, res) => {
     try {
         const courseOriginId = req.query.course_origin_id;
