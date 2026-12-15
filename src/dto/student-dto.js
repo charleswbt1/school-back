@@ -7,7 +7,8 @@ class Payment {
         amount,
         date,
         url,
-        source
+        source,
+        extension = false
     }) {
         this.id = id;
         this.type = type;
@@ -17,6 +18,7 @@ class Payment {
         this.date = date;
         this.url = url;
         this.source = source;
+        this.extension = extension === true;
     }
 }
 class Document {

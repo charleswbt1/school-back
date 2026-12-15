@@ -220,7 +220,7 @@ router.get('/data', authenticateToken, async (req, res) => {
     }
 });
 router.post('/bill', authenticateToken, async (req, res) => {
-    const { url, amount, student_id, year, month, type, source, is_refund } = req.body;
+    const { url, amount, student_id, year, month, type, source, is_refund, extension } = req.body;
     try {
         if (amount <= 0) {
             return res.status(400).json({ message: 'Monto no válido' });
@@ -239,7 +239,8 @@ router.post('/bill', authenticateToken, async (req, res) => {
             date: new Date(),
             year: `${year}`,
             month: month,
-            url
+            url,
+            extension: extension === true
         });
         student.cost_completed = parseFloat(student.cost_completed) + parseFloat(amountFinal);
 
