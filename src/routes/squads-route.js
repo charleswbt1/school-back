@@ -1,55 +1,62 @@
 const express = require('express');
 const router = express.Router();
-const authenticateToken = require('../config/auth-middleware.js');
-const Utils = require('../config/utils.js');
-const Repository = require('../repositories/repository.js');
-const SquadDto = require('../dto/squad-dto.js');
+const auth = require('../config/auth-middleware');
+const Repository = require('../repositories/repository');
+const SquadDto = require('../dto/squad-dto');
+const { record, sendError } = require('../security/access');
 
 const repositoryName = 'squads';
 
-router.post('', authenticateToken, async (req, res) => {
+// Catálogo global. auth aplica los permisos de request-policy.js.
+// Si algún documento antiguo tiene team_id, no se usa ni se expone.
+function formatSquad(entity) {
+    const { team_id, ...data } = entity;
+    return Repository.formatDates(data);
+}
+
+router.post('', auth, async (req, res) => {
     try {
-        const request = new SquadDto(req.body);
         const entity = await Repository.create(
-            request, repositoryName, { user: req.user }
+            new SquadDto(req.body),
+            repositoryName,
+            { user: req.user }
         );
-        res.status(201).json(Utils.formatDates(entity));
+        return res.status(201).json(formatSquad(entity));
     } catch (error) {
-        console.error('squads post', error);
-        res.status(409).json({ message: 'Fallo al registrar asociado' });
+        return sendError(res, error, 'Fallo al registrar escuela');
     }
 });
-router.get('', authenticateToken, async (req, res) => {
+
+router.get('', auth, async (req, res) => {
     try {
-        const id = req.query.id;
-        const state = req.query.state;
-        var entities;
-        if (id) {
-            const entity = await Repository.getById(id, repositoryName);
-            entities = entity ? [entity] : [];
-        } else {
-            const filters = [];
-            if (state) {
-                filters.push(['state', '==', state]);
-            }
-            entities = await Repository.query(repositoryName, filters);
-        }
-        res.status(200).json(entities.map(Utils.formatDates));
+        const { id, state } = req.query;
+        const entities = id
+            ? [await record(repositoryName, id)]
+            : await Repository.query(
+                repositoryName,
+                state ? [['state', '==', state]] : []
+            );
+
+        return res.status(200).json(entities.map(formatSquad));
     } catch (error) {
-        console.error('squads get', error);
-        res.status(412).json({ message: 'Fallo al consultar asociado' });
+        return sendError(res, error, 'Fallo al consultar escuelas');
     }
 });
-router.patch('', authenticateToken, async (req, res) => {
+
+router.patch('', auth, async (req, res) => {
     try {
-        const id = req.query.id;
+        const existing = await record(repositoryName, req.query.id);
+
         const entity = await Repository.update(
-            id, req.body, repositoryName, { user: req.user }
+            existing.id,
+            new SquadDto(req.body),
+            repositoryName,
+            { user: req.user }
         );
-        res.status(200).json(Utils.formatDates(entity));
+
+        return res.status(200).json(formatSquad(entity));
     } catch (error) {
-        console.error('squads patch:', error);
-        res.status(412).json({ message: 'Fallo al actualizar asociado' });
+        return sendError(res, error, 'Fallo al actualizar escuela');
     }
 });
 

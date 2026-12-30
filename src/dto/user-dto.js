@@ -11,7 +11,8 @@ class UserDto {
         email,
         image,
         state,
-        team_id
+        team_id,
+        access_team_ids
     }) {
         this.nick_name = nick_name;
         this.password = password;
@@ -25,6 +26,7 @@ class UserDto {
         this.image = image;
         this.state = state;
         this.team_id = team_id;
+        this.access_team_ids = access_team_ids;
     }
 }
 

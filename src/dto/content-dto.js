@@ -32,12 +32,14 @@ class Module {
 
 class ContentDto {
     constructor({
+        team_id,
         coordinator_id,
         name,
         description,
         state,
         modules = []
     }) {
+        this.team_id = team_id;
         this.coordinator_id = coordinator_id;
         this.name = name;
         this.description = description;

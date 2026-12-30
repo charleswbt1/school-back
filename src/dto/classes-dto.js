@@ -17,6 +17,7 @@ class MediaClassDto {
 }
 class ClassesDto {
     constructor({
+        team_id,
         course_id,
         content_id,
         module_id,
@@ -25,6 +26,7 @@ class ClassesDto {
         materials = [],
         jobs = []
     }) {
+        this.team_id = team_id;
         this.course_id = course_id;
         this.content_id = content_id;
         this.module_id = module_id;

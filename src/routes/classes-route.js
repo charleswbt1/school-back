@@ -1,64 +1,43 @@
 const express = require('express');
 const router = express.Router();
-const authenticateToken = require('../config/auth-middleware.js');
-const Utils = require('../config/utils.js');
-const Repository = require('../repositories/repository.js');
-const ClassesDto = require('../dto/classes-dto.js');
-
-const repositoryName = 'classes';
-
-router.post('', authenticateToken, async (req, res) => {
+const auth = require('../config/auth-middleware');
+const Repository = require('../repositories/repository');
+const ClassesDto = require('../dto/classes-dto');
+const { courseFor, findCourses, record, error, sendError } = require('../security/access');
+const { examFor } = require('../security/resource-scope');
+async function dataFor(user, body, course) {
+    const content = await record('contents', course.content_id);
+    if (!(content.modules || []).some(m => m.id === body.module_id)) throw error(400, 'Módulo no pertenece al curso');
+    for (const job of body.jobs || []) if (typeof job.link === 'string' && job.link.startsWith('EXA_')) await examFor(user, job.link);
+    return new ClassesDto({ ...body, team_id: course.team_id, course_id: course.id, content_id: course.content_id, teacher_id: course.teacher_id });
+}
+router.post('', auth, async (req, res) => {
     try {
-        const request = new ClassesDto(req.body);
-        const entity = await Repository.create(
-            request, repositoryName, { user: req.user }
-        );
-        res.status(201).json(Utils.formatDates(entity));
-    } catch (error) {
-        console.error('classes post', error);
-        res.status(409).json({ message: 'Fallo al registrar clase' });
-    }
+        const course = await courseFor(req.user, req.body.course_id);
+        return res.status(201).json(Repository.formatDates(await Repository.create(await dataFor(req.user, req.body, course), 'classes', { user: req.user })));
+    } catch (e) { return sendError(res, e); }
 });
-router.get('', authenticateToken, async (req, res) => {
+router.get('', auth, async (req, res) => {
     try {
-        const id = req.query.id;
-        const courseId = req.query.course_id;
-        const moduleId = req.query.module_id;
-        const teacherId = req.query.teacher_id;
-        var entities;
-        if (id) {
-            const entity = await Repository.getById(id, repositoryName);
-            entities = entity ? [entity] : [];
+        let data;
+        if (req.query.id) {
+            const entity = await record('classes', req.query.id); await courseFor(req.user, entity.course_id); data = [entity];
         } else {
             const filters = [];
-            if (courseId) {
-                filters.push(['course_id', '==', courseId]);
-            }
-            if (moduleId) {
-                filters.push(['module_id', '==', moduleId]);
-            }
-            if (teacherId) {
-                filters.push(['teacher_id', '==', teacherId]);
-            }
-            entities = await Repository.query(repositoryName, filters);
+            if (req.query.module_id) filters.push(['module_id', '==', req.query.module_id]);
+            if (req.query.teacher_id) filters.push(['teacher_id', '==', req.query.teacher_id]);
+            const courses = req.query.course_id ? [await courseFor(req.user, req.query.course_id)] : await findCourses(req.user);
+            data = await Repository.queryInChunks('classes', 'course_id', courses.map(c => c.id), filters);
         }
-        res.status(200).json(entities.map(Utils.formatDates));
-    } catch (error) {
-        console.error('classes get', error);
-        res.status(412).json({ message: 'Fallo al consultar clase' });
-    }
+        return res.json(data.map(d => Repository.formatDates(d)));
+    } catch (e) { return sendError(res, e); }
 });
-router.patch('', authenticateToken, async (req, res) => {
+router.patch('', auth, async (req, res) => {
     try {
-        const id = req.query.id;
-        const entity = await Repository.update(
-            id, new ClassesDto(req.body), repositoryName, { user: req.user }
-        );
-        res.status(200).json(Utils.formatDates(entity));
-    } catch (error) {
-        console.error('classes patch', error);
-        res.status(412).json({ message: 'Fallo al actualizar clase' });
-    }
+        const existing = await record('classes', req.query.id);
+        const course = await courseFor(req.user, existing.course_id);
+        const data = await dataFor(req.user, { ...existing, ...req.body, module_id: existing.module_id }, course);
+        return res.json(Repository.formatDates(await Repository.update(existing.id, data, 'classes', { user: req.user })));
+    } catch (e) { return sendError(res, e); }
 });
-
 module.exports = router;

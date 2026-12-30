@@ -1,69 +1,38 @@
 const express = require('express');
 const router = express.Router();
-const authenticateToken = require('../config/auth-middleware.js');
-const Repository = require('../repositories/repository.js');
-const ChatMessageDto = require('../dto/chat-message-dto.js');
-const repositoryName = 'chat-messages';
-
-router.post('', authenticateToken, async (req, res) => {
+const auth = require('../config/auth-middleware');
+const Repository = require('../repositories/repository');
+const ChatMessageDto = require('../dto/chat-message-dto');
+const { record, isAdmin, error, sendError } = require('../security/access');
+const { conversationFor } = require('../security/resource-scope');
+router.post('', auth, async (req, res) => {
     try {
-        const request = new ChatMessageDto(req.body);
-        request.sender_name = req.user.first_name;
-        request.sender_id = req.user.id;
-        const entity = await Repository.create(
-            request, repositoryName
-        );
-        res.status(201).json(Repository.formatDates(entity));
-    } catch (error) {
-        console.error('chat message post', error);
-        res.status(409).json({ message: 'Fallo al registrar mensaje' });
-    }
+        const conv = await conversationFor(req.user, req.body.conversation_id);
+        if (typeof req.body.text !== 'string' || !req.body.text.trim() || req.body.text.length > 4000) throw error(400, 'Mensaje inválido');
+        const data = new ChatMessageDto({ conversation_id: conv.id, sender_id: req.user.id, sender_name: req.user.first_name, text: req.body.text.trim(), type: 'text' });
+        return res.status(201).json(Repository.formatDates(await Repository.create(data, 'chat-messages', { user: req.user })));
+    } catch (e) { return sendError(res, e); }
 });
-
-router.get('', authenticateToken, async (req, res) => {
+router.get('', auth, async (req, res) => {
     try {
-        const id = req.query.id;
-        const conversationId = req.query.conversation_id;
-        const senderId = req.query.sender_id;
-        var entities;
-
-        if (id) {
-            const entity = await Repository.getById(id, repositoryName);
-            entities = entity ? [entity] : [];
-        } else {
-            const filters = [];
-            if (conversationId) {
-                filters.push(['conversation_id', '==', conversationId]);
-            }
-            if (senderId) {
-                filters.push(['sender_id', '==', senderId]);
-            }
-
-            entities = await Repository.query(repositoryName, filters,
-                {
-                    field: 'createdAt',
-                    direction: 'asc'
-                }
-            );
+        let data;
+        if (req.query.id) { const m = await record('chat-messages', req.query.id); await conversationFor(req.user, m.conversation_id); data = [m]; }
+        else {
+            const conv = await conversationFor(req.user, req.query.conversation_id);
+            const filters = [['conversation_id', '==', conv.id]];
+            if (req.query.sender_id) filters.push(['sender_id', '==', req.query.sender_id]);
+            data = await Repository.query('chat-messages', filters, { field: 'createdAt', direction: 'asc' });
         }
-        res.status(200).json(entities.map(entity => Repository.formatDates(entity)));
-    } catch (error) {
-        console.error('chat message get', error);
-        res.status(412).json({ message: 'Fallo al consultar mensaje' });
-    }
+        return res.json(data.map(m => Repository.formatDates(m)));
+    } catch (e) { return sendError(res, e); }
 });
-
-router.patch('', authenticateToken, async (req, res) => {
+router.patch('', auth, async (req, res) => {
     try {
-        const id = req.query.id;
-        const entity = await Repository.update(
-            id, new ChatMessageDto(req.body), repositoryName
-        );
-        res.status(200).json(Repository.formatDates(entity));
-    } catch (error) {
-        console.error('chat message patch', error);
-        res.status(412).json({ message: 'Fallo al actualizar mensaje' });
-    }
+        const m = await record('chat-messages', req.query.id);
+        await conversationFor(req.user, m.conversation_id);
+        if (!isAdmin(req.user) && m.sender_id !== req.user.id) throw error(403, 'No puedes editar mensajes de otro usuario');
+        if (typeof req.body.text !== 'string' || !req.body.text.trim() || req.body.text.length > 4000) throw error(400, 'Mensaje inválido');
+        return res.json(Repository.formatDates(await Repository.update(m.id, { text: req.body.text.trim() }, 'chat-messages', { user: req.user })));
+    } catch (e) { return sendError(res, e); }
 });
-
 module.exports = router;

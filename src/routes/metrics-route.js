@@ -2,15 +2,11 @@ const express = require('express');
 const router = express.Router();
 const authenticateToken = require('../config/auth-middleware.js');
 const Repository = require('../repositories/repository.js');
+const { findCourses, isAdmin } = require('../security/access');
 
 router.get('/dashboard', authenticateToken, async (req, res) => {
     try {
-        const { id: userId, role, team_id: teamId } = req.user;
         const { year, month } = req.query;
-
-        if (!['admin', 'director', 'coordinator'].includes(role)) {
-            return res.status(403).json({ message: 'No tienes permisos' });
-        }
 
         if (typeof year !== 'string' || typeof month !== 'string') {
             return res.status(400).json({ message: 'Año o mes seleccionado no válido' });
@@ -25,30 +21,14 @@ router.get('/dashboard', authenticateToken, async (req, res) => {
         }
         const isHistoricalPeriod = selectedPeriod < getCurrentPeriod();
 
-        // FILTROS POR ROL
-        const teamFilters = [];
-        const coordinatorFilters = [['role', '==', 'coordinator']];
-        if (role !== 'admin') {
-            teamFilters.push(['id', '==', teamId]);
-            coordinatorFilters.push(['team_id', '==', teamId]);
-        }
-        if (role === 'coordinator') {
-            coordinatorFilters.push(['id', '==', userId]);
-        }
-
-        // EQUIPOS Y COORDINADORES
-        const [teams, users] = await Promise.all([
-            Repository.query('teams', teamFilters),
-            Repository.query('users', coordinatorFilters)
+        // El alcance configura qué cursos participan, no el nombre del rol.
+        const allCourses = await findCourses(req.user);
+        const teamIdsFromCourses = [...new Set(allCourses.map(c => c.team_id).filter(Boolean))];
+        const coordinatorIds = [...new Set(allCourses.map(c => c.coordinator_id).filter(Boolean))];
+        const [teams, coordinators] = await Promise.all([
+            isAdmin(req.user) ? Repository.query('teams') : Repository.queryInChunks('teams', 'id', teamIdsFromCourses),
+            Repository.queryInChunks('users', 'id', coordinatorIds)
         ]);
-        const teamIds = new Set(teams.map(team => team.id));
-        const coordinators = users.filter(user => teamIds.has(user.team_id));
-        const coordinatorIds = coordinators.map(coordinator => coordinator.id);
-
-        // CURSOS
-        const allCourses = coordinatorIds.length
-            ? await Repository.queryInChunks('courses', 'coordinator_id', coordinatorIds)
-            : [];
 
         // EXCLUIR CURSOS FUTUROS
         const courses = allCourses.filter(course => {

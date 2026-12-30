@@ -1,5 +1,6 @@
 class CourseDto {
     constructor({
+        team_id,
         name,
         description,
         type,
@@ -31,6 +32,7 @@ class CourseDto {
         hours_week,
         model
     }) {
+        this.team_id = team_id;
         this.name = name;
         this.description = description;
         this.type = type;

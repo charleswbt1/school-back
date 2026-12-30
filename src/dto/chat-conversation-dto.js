@@ -14,6 +14,7 @@ class ChatParticipantDto {
 class ChatConversationDto {
     constructor({
         id,
+        team_id,
         name = '',
         type = 'direct',
         course = null,
@@ -23,6 +24,7 @@ class ChatConversationDto {
         unread_count = {}
     }) {
         this.id = id || `CONV_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+        this.team_id = team_id;
         this.name = name;
         this.type = type;
         this.course = course;

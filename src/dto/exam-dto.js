@@ -18,6 +18,7 @@ class QuestionDto {
 }
 class ExamDto {
     constructor({
+        team_id,
         coordinator_id,
         teacher_id,
         name,
@@ -27,6 +28,7 @@ class ExamDto {
         theme,
         questions = []
     }) {
+        this.team_id = team_id;
         this.coordinator_id = coordinator_id;
         this.teacher_id = teacher_id;
         this.name = name;

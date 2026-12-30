@@ -1,56 +1,29 @@
 const express = require('express');
 const router = express.Router();
-const authenticateToken = require('../config/auth-middleware.js');
-const Utils = require('../config/utils.js');
-const Repository = require('../repositories/repository.js');
-const TeamDto = require('../dto/team-dto.js');
-
-const repositoryName = 'teams';
-
-router.post('', authenticateToken, async (req, res) => {
+const auth = require('../config/auth-middleware');
+const Repository = require('../repositories/repository');
+const TeamDto = require('../dto/team-dto');
+const { isAdmin, ensureTeam, record, error, sendError } = require('../security/access');
+router.get('', auth, async (req, res) => {
     try {
-        const request = new TeamDto(req.body);
-        const entity = await Repository.create(
-            request, repositoryName, { user: req.user }
-        );
-        res.status(201).json(Utils.formatDates(entity));
-    } catch (error) {
-        console.error('teams post', error);
-        res.status(409).json({ message: 'Fallo al registrar equipo' });
-    }
+        const { id, state } = req.query;
+        if (id) { ensureTeam(req.user, id); return res.json([Repository.formatDates(await record('teams', id))]); }
+        const filters = state ? [['state', '==', state]] : [];
+        const data = isAdmin(req.user) ? await Repository.query('teams', filters) : await Repository.queryInChunks('teams', 'id', req.user.team_ids, filters);
+        return res.json(data.map(d => Repository.formatDates(d)));
+    } catch (e) { return sendError(res, e); }
 });
-router.get('', authenticateToken, async (req, res) => {
+router.post('', auth, async (req, res) => {
     try {
-        const id = req.query.id;
-        const state = req.query.state;
-        var entities;
-        if (id) {
-            const entity = await Repository.getById(id, repositoryName);
-            entities = entity ? [entity] : [];
-        } else {
-            const filters = [];
-            if (state) {
-                filters.push(['state', '==', state]);
-            }
-            entities = await Repository.query(repositoryName, filters);
-        }
-        res.status(200).json(entities.map(Utils.formatDates));
-    } catch (error) {
-        console.error('teams get', error);
-        res.status(412).json({ message: 'Fallo al consultar equipo' });
-    }
+        return res.status(201).json(Repository.formatDates(await Repository.create(new TeamDto(req.body), 'teams', { user: req.user })));
+    } catch (e) { return sendError(res, e); }
 });
-router.patch('', authenticateToken, async (req, res) => {
+router.patch('', auth, async (req, res) => {
     try {
-        const id = req.query.id;
-        const entity = await Repository.update(
-            id, req.body, repositoryName, { user: req.user }
-        );
-        res.status(200).json(Utils.formatDates(entity));
-    } catch (error) {
-        console.error('teams patch', error);
-        res.status(412).json({ message: 'Fallo al actualizar equipo' });
-    }
+        ensureTeam(req.user, req.query.id);
+        const body = new TeamDto(req.body);
+        if (!isAdmin(req.user) && body.stripe_id !== undefined) throw error(403, 'No puedes modificar la cuenta de Stripe');
+        return res.json(Repository.formatDates(await Repository.update(req.query.id, body, 'teams', { user: req.user })));
+    } catch (e) { return sendError(res, e); }
 });
-
 module.exports = router;

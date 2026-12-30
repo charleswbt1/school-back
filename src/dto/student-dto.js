@@ -59,6 +59,7 @@ class JobDto {
 
 class StudentDto {
     constructor({
+        team_id,
         school_id,
         user_id,
         course_id,
@@ -77,6 +78,7 @@ class StudentDto {
         notes,
         jobs
     }) {
+        this.team_id = team_id;
         this.school_id = school_id;
         this.user_id = user_id;
         this.course_id = course_id;

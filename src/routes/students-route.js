@@ -7,10 +7,24 @@ const Repository = require('../repositories/repository.js');
 const StudentDto = require('../dto/student-dto.js');
 
 const repositoryName = 'students';
+const { bucketPath } = require('../security/storage-scope');
+function requireStudentPath(url, student, kind) {
+    const path = bucketPath(url, getBucket());
+    const prefix = `courses/${student.course_id}/${student.id}/`;
+    if (!path.startsWith(prefix) || kind === 'payment' && !path.startsWith(prefix + 'payment/')) throw accessError(403, 'Archivo de otro alumno');
+    return path;
+}
+const { courseFor, studentFor, findStudents, findCourses, record, ensureTeam, isAdmin, hasPermission, error: accessError, sendError } = require('../security/access');
+
 
 router.post('', authenticateToken, async (req, res) => {
     const { user_id, course_id, adviser_id } = req.body;
     try {
+        const course = await courseFor(req.user, course_id);
+        const user = await record('users', user_id);
+        ensureTeam(req.user, user.team_id);
+        if (user.team_id !== course.team_id || user.role === 'admin' || req.user.scope === 'self' && user_id !== req.user.id) throw accessError(403, 'Usuario fuera del alcance del curso');
+        if (adviser_id && adviser_id !== course.adviser_id) { const adviser = await record('users', adviser_id); if (adviser.team_id !== course.team_id) throw accessError(403, 'Asesor de otro equipo'); }
         const student = await Repository.query(
             'students',
             [
@@ -24,12 +38,13 @@ router.post('', authenticateToken, async (req, res) => {
                 user_id: student[0].user_id
             });
         }
-        const course = await Repository.getById(course_id, 'courses');
         const content = await Repository.getById(course.content_id, 'contents');
         const studentDto = new StudentDto({
             school_id: '',
+            state: 'pending',
             user_id: user_id,
             course_id: course_id,
+            team_id: course.team_id,
             adviser_id: adviser_id || course.adviser_id,
             coordinator_id: course.coordinator_id,
             image: course.image,
@@ -47,22 +62,12 @@ router.post('', authenticateToken, async (req, res) => {
         const newStudent = await Repository.create(
             studentDto, repositoryName, { user: req.user }
         );
-        newStudent.state = 'pending';
-        await Repository.update(newStudent.id, newStudent, repositoryName);
-        const user = await Repository.getById(user_id, 'users');
-        if (!user.team_id) {
-            // TODO eliminar cuando todos tengan team_id
-            const coordinator = await Repository.getById(course.coordinator_id, 'users');
-            user.team_id = coordinator.team_id;
-            await Repository.update(user_id, user, 'users');
-        }
         res.status(201).json({
             id: newStudent.id,
             user_id: newStudent.user_id
         });
     } catch (error) {
-        console.error('students post', error);
-        res.status(500).json({ message: 'Fallo al registrar alumno' });
+        return sendError(res, error, 'Fallo al registrar alumno');
     }
 });
 router.get('', authenticateToken, async (req, res) => {
@@ -72,8 +77,8 @@ router.get('', authenticateToken, async (req, res) => {
         const courseId = req.query.course_id;
         var entities;
         if (id) {
-            const entity = await Repository.getById(id, repositoryName);
-            entities = entity ? [entity] : [];
+            const entity = await studentFor(req.user, id);
+            entities = [entity];
         } else {
             const filters = [];
             if (state) {
@@ -83,36 +88,37 @@ router.get('', authenticateToken, async (req, res) => {
                 filters.push(['course_id', '==', courseId]);
                 filters.push(['state', '==', 'active']);
             }
-            entities = await Repository.query(repositoryName, filters);
+            entities = await findStudents(req.user, filters);
         }
-        res.status(200).json(entities.map(entity => Repository.formatDates(entity)));
+        res.status(200).json(entities.map(entity => { const data = { ...entity }; if (!hasPermission(req.user, 'payments.read') && entity.user_id !== req.user.id) { delete data.payments; delete data.cost_completed; } return Repository.formatDates(data); }));
     } catch (error) {
-        console.error('students get', error);
-        res.status(412).json({ message: 'Fallo al consultar alumno' });
+        return sendError(res, error, 'Fallo al consultar alumno');
     }
 });
 router.patch('', authenticateToken, async (req, res) => {
     try {
         const id = req.query.id;
+        await studentFor(req.user, id);
+        const allowed = ['school_id', 'state'];
+        if (Object.keys(req.body).some(k => !allowed.includes(k))) throw accessError(400, 'Campo no permitido; usa la operación correspondiente');
         const entity = await Repository.update(
             id, req.body, repositoryName, { user: req.user }
         );
         res.status(200).json(Utils.formatDates(entity));
     } catch (error) {
-        console.error('students patch', error);
-        res.status(412).json({ message: 'Fallo al actualizar alumno' });
+        return sendError(res, error, 'Fallo al actualizar alumno');
     }
 });
 router.delete('', authenticateToken, async (req, res) => {
     try {
         const id = req.query.id;
-        const entity = await Repository.getById(id, repositoryName);
+        const entity = await studentFor(req.user, id);
         if (!entity) {
             return res.status(404).json({ message: 'Estudiante no encontrado' });
         }
         entity.documents.forEach(async document => {
             if (document.url && !document.url.includes('stripe.jpg')) {
-                await deleteFile(document.url);
+                await deleteFile(document.url, entity);
             }
         });
         await Repository.delete(
@@ -120,20 +126,14 @@ router.delete('', authenticateToken, async (req, res) => {
         );
         res.status(200).json({ message: 'Estudiante eliminado exitosamente' });
     } catch (error) {
-        console.error('students delete', error);
-        res.status(412).json({ message: 'Fallo al borrar alumno' });
+        return sendError(res, error, 'Fallo al borrar alumno');
     }
 });
 
 router.get('/courses', authenticateToken, async (req, res) => {
     try {
         const userId = req.user.id;
-        const entities = await Repository.query(
-            'students',
-            [
-                ['user_id', '==', userId]
-            ]
-        );
+        const entities = await findStudents(req.user, [['user_id', '==', userId]]);
         res.status(200).json(entities.map(entity => ({
             course_id: entity.course_id,
             course_name: entity.course_name,
@@ -141,14 +141,13 @@ router.get('/courses', authenticateToken, async (req, res) => {
             image: entity.image
         })));
     } catch (error) {
-        console.error('students courses', error);
-        res.status(412).json({ message: 'Fallo al consultar los cursos del alumno' });
+        return sendError(res, error, 'Fallo al consultar los cursos del alumno');
     }
 });
 router.get('/data', authenticateToken, async (req, res) => {
     try {
         const userId = req.user.id;
-        const role = req.user.role;
+        const scope = req.user.scope;
         const courseId = req.query.course_id;
 
         let modulesTotal = 0;
@@ -157,13 +156,13 @@ router.get('/data', authenticateToken, async (req, res) => {
         const filters = [];
         let entities = [];
 
-        if (role === 'adviser') {
+        if (scope === 'adviser') {
             const today = new Date().toISOString().split('T')[0];
             const coursesAvaliables = await Repository.query('courses', [
                 ['state', '==', 'active'],
                 ['date_init', '>=', today]
             ]);
-            const courses = coursesAvaliables.filter(course => course.adviser_id === userId);
+            const courses = coursesAvaliables.filter(course => course.adviser_id === userId && req.user.team_ids.includes(course.team_id));
             for (const course of courses) {
                 const students = await Repository.query(repositoryName, [
                     ['course_id', '==', course.id]
@@ -176,19 +175,20 @@ router.get('/data', authenticateToken, async (req, res) => {
                 );
             }
         }
-        if (role === 'coordinator') {
+        if (scope === 'coordinator') {
             filters.push(['coordinator_id', '==', userId]);
-            entities = await Repository.query(repositoryName, filters);
+            entities = await findStudents(req.user, filters);
         }
+        if (!courseId && scope !== 'adviser' && scope !== 'coordinator') entities = await findStudents(req.user);
         if (courseId) {
             filters.push(['course_id', '==', courseId]);
             filters.push(['state', '==', 'active']);
 
-            const course = await Repository.getById(courseId, 'courses');
+            const course = await courseFor(req.user, courseId);
             const content = await Repository.getById(course.content_id, 'contents');
             modulesTotal = content.modules.length;
             contentId = course.content_id;
-            entities = await Repository.query(repositoryName, filters);
+            entities = await findStudents(req.user, filters);
         }
 
         const response = await Promise.all(
@@ -206,36 +206,36 @@ router.get('/data', authenticateToken, async (req, res) => {
                     modulesTotal: modulesTotal,
                     notes: entity.notes,
                     content_id: contentId,
-                    total_paid: entity.payments.reduce((sum, payment) => sum + Number(payment.amount || 0), 0),
+                    total_paid: hasPermission(req.user, 'payments.read') ? (entity.payments || []).reduce((sum, payment) => sum + Number(payment.amount || 0), 0) : 0,
                     adviser_id: entity.adviser_id,
                     date_init: entity.date_init,
-                    payments: entity.payments
+                    payments: hasPermission(req.user, 'payments.read') ? entity.payments : []
                 };
             }
             ));
         res.status(200).json(response);
     } catch (error) {
-        console.error('students data', error);
-        res.status(412).json({ message: 'Fallo al consultar los datos del alumno' });
+        return sendError(res, error, 'Fallo al consultar los datos del alumno');
     }
 });
 router.post('/bill', authenticateToken, async (req, res) => {
     const { url, amount, student_id, year, month, type, source, is_refund, extension } = req.body;
     try {
-        if (amount <= 0) {
+        if (!Number.isFinite(Number(amount)) || Number(amount) <= 0) {
             return res.status(400).json({ message: 'Monto no válido' });
         }
-        const student = await Repository.getById(student_id, repositoryName);
+        const student = await studentFor(req.user, student_id);
         if (!student) {
             return res.status(409).json({ message: 'No se encontró al estudiante' });
         }
+        if (url) requireStudentPath(url, student, 'payment');
         const amountFinal = is_refund ? Number(amount) * -1 : Number(amount);
 
         student.payments.push({
             id: `PAY_${Date.now()}`,
             amount: amountFinal,
             type,
-            source: source,
+            source: req.user.role,
             date: new Date(),
             year: `${year}`,
             month: month,
@@ -263,21 +263,20 @@ router.post('/bill', authenticateToken, async (req, res) => {
             message: "Registro de pago exitoso"
         });
     } catch (error) {
-        console.error('students bill post', error);
-        res.status(500).json({ message: 'Fallo al registrar pago' });
+        return sendError(res, error, 'Fallo al registrar pago');
     }
 });
 router.delete('/bill', authenticateToken, async (req, res) => {
     try {
         const { student_id, payment_id } = req.body;
-        const student = await Repository.getById(student_id, repositoryName);
+        const student = await studentFor(req.user, student_id);
         const payment = student.payments.find(payment => payment.id === payment_id);
+        if (!payment) throw accessError(404, 'Pago no encontrado');
+        if (payment.source === 'stripe') throw accessError(400, 'Los pagos Stripe deben conciliarse mediante Stripe');
 
         if (payment.url && !payment.url.includes('stripe.jpg')) {
             const bucket = getBucket();
-            const filePath = decodeURIComponent(
-                new URL(payment.url).pathname.replace(`/${bucket.name}/`, "")
-            );
+            const filePath = requireStudentPath(payment.url, student, 'payment');
             await bucket.file(filePath).delete();
         }
 
@@ -290,18 +289,18 @@ router.delete('/bill', authenticateToken, async (req, res) => {
             message: "Eliminacion de pago exitoso"
         });
     } catch (error) {
-        console.error('students bill delete', error);
-        res.status(500).json({ message: 'Fallo al eliminar pago' });
+        return sendError(res, error, 'Fallo al eliminar pago');
     }
 });
 router.post('/document', authenticateToken, async (req, res) => {
     const { url, type, student_id, job_id, job_score } = req.body;
     try {
-        const student = await Repository.getById(student_id, repositoryName);
+        const student = await studentFor(req.user, student_id);
         if (!student) {
             return res.status(409).json({ message: 'No se encontró al estudiante' });
         }
 
+        requireStudentPath(url, student, 'document');
         if (type === 'job') {
             if (!student.jobs) {
                 student.jobs = [];
@@ -315,7 +314,7 @@ router.post('/document', authenticateToken, async (req, res) => {
                     link: url,
                     date: new Date(),
                     id: job_id,
-                    score: job_score || 0
+                    score: 0
                 });
             }
         } else {
@@ -333,14 +332,13 @@ router.post('/document', authenticateToken, async (req, res) => {
             message: `Registro de documento ${type} exitoso`
         });
     } catch (error) {
-        console.error('students document post', JSON.stringify(req.body), error);
-        res.status(500).json({ message: 'Fallo al registrar documento' });
+        return sendError(res, error, 'Fallo al registrar documento');
     }
 });
 router.delete('/document', authenticateToken, async (req, res) => {
     try {
         const { student_id, type, job_id } = req.body;
-        const student = await Repository.getById(student_id, repositoryName);
+        const student = await studentFor(req.user, student_id);
         const url = job_id
             ? student.jobs.find(job => job.id === job_id)?.link
             : student.documents.find(document => document.type === type)?.url;
@@ -349,9 +347,7 @@ router.delete('/document', authenticateToken, async (req, res) => {
         }
 
         const bucket = getBucket();
-        const filePath = decodeURIComponent(
-            new URL(url).pathname.replace(`/${bucket.name}/`, "")
-        );
+        const filePath = requireStudentPath(url, student, 'document');
         await bucket.file(filePath).delete();
 
         if (job_id) {
@@ -366,17 +362,16 @@ router.delete('/document', authenticateToken, async (req, res) => {
         )
         res.status(200).json({ message: "Eliminacion de documento exitoso" });
     } catch (error) {
-        console.error('students document delete', error);
-        res.status(500).json({ message: 'Fallo al eliminar documento' });
+        return sendError(res, error, 'Fallo al eliminar documento');
     }
 });
 router.post('/qualification', authenticateToken, async (req, res) => {
     const { module_id, qualification, student_id, state } = req.body;
     try {
-        if (qualification <= 0 || qualification > 10) {
+        if (!Number.isFinite(Number(qualification)) || qualification <= 0 || qualification > 10) {
             return res.status(400).json({ message: 'Calificación no válida' });
         }
-        const student = await Repository.getById(student_id, repositoryName);
+        const student = await studentFor(req.user, student_id);
         if (!student) {
             return res.status(409).json({ message: 'No se encontró al estudiante' });
         }
@@ -413,17 +408,16 @@ router.post('/qualification', authenticateToken, async (req, res) => {
             finished: content.modules.length === approvedModules
         });
     } catch (error) {
-        console.error('students qualification', error);
-        res.status(500).json({ message: 'Fallo en registrar calificación' });
+        return sendError(res, error, 'Fallo en registrar calificación');
     }
 });
 router.post('/job-qualification', authenticateToken, async (req, res) => {
     const { student_id, job_id, qualification } = req.body;
     try {
-        if (qualification < 0 || qualification > 10) {
+        if (!Number.isFinite(Number(qualification)) || qualification < 0 || qualification > 10) {
             return res.status(400).json({ message: 'Calificación no válida' });
         }
-        const student = await Repository.getById(student_id, repositoryName);
+        const student = await studentFor(req.user, student_id);
         if (!student) {
             return res.status(409).json({ message: 'No se encontró al estudiante' });
         }
@@ -450,14 +444,13 @@ router.post('/job-qualification', authenticateToken, async (req, res) => {
             message: "Registro de calificación de trabajo exitoso"
         });
     } catch (error) {
-        console.error('student job-qualification', JSON.stringify(req.body), error);
-        res.status(500).json({ message: 'Fallo en registrar calificación de trabajo' });
+        return sendError(res, error, 'Fallo en registrar calificación de trabajo');
     }
 });
 router.get('/control', authenticateToken, async (req, res) => {
     try {
         const courseId = req.query.course_id;
-        const course = await Repository.getById(courseId, 'courses');
+        const course = await courseFor(req.user, courseId);
         var entities = await Repository.query(
             'students',
             [
@@ -481,7 +474,7 @@ router.get('/control', authenticateToken, async (req, res) => {
                     state: entity?.state,
                     school_id: entity.school_id,
                     adviser_id: entity.adviser_id,
-                    payments: entity.payments || [],
+                    payments: hasPermission(req.user, 'payments.read') ? entity.payments || [] : [],
                     documents: entity.documents || []
                 };
             }
@@ -497,17 +490,14 @@ router.get('/control', authenticateToken, async (req, res) => {
         }
         res.status(200).json(response);
     } catch (error) {
-        console.error('students control', error);
-        res.status(412).json({ message: 'Fallo al consultar el control del alumno' });
+        return sendError(res, error, 'Fallo al consultar el control del alumno');
     }
 });
 
-async function deleteFile(fileUrl) {
+async function deleteFile(fileUrl, student) {
     try {
         const bucket = getBucket();
-        const filePath = decodeURIComponent(
-            new URL(fileUrl).pathname.replace(`/${bucket.name}/`, "")
-        );
+        const filePath = requireStudentPath(fileUrl, student, 'document');
         await bucket.file(filePath).delete();
     } catch (error) {
         console.error('Error deleting file', fileUrl, error);

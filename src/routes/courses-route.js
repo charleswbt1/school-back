@@ -6,17 +6,21 @@ const Repository = require('../repositories/repository.js');
 const CourseDto = require('../dto/course-dto.js');
 
 const repositoryName = 'courses';
+const { isAdmin, ensureTeam, record, courseFor, studentFor, findCourses, error, sendError, canCourse } = require('../security/access');
+const { verifyCourseAssignments, protectFields } = require('../security/resource-scope');
 
 router.post('', authenticateToken, async (req, res) => {
     try {
         const request = new CourseDto(req.body);
-        if (req.user.role === 'coordinator') {
+        if (req.user.scope === 'coordinator') {
             request.coordinator_id = req.user.id;
         }
         if (!request.coordinator_id || !request.teacher_id || !request.content_id || !request.name || !request.date_init) {
             throw new Error('Faltan datos obligatorios');
         }
-        const squad = await Repository.getById(request.squad_id, 'squads');
+        request.team_id = await verifyCourseAssignments(req.user, request);
+        if (req.user.scope === 'teacher' && request.teacher_id !== req.user.id || req.user.scope === 'adviser' && request.adviser_id !== req.user.id || req.user.scope === 'self') throw error(403, 'No tienes acceso al curso');
+        const squad = await record('squads', request.squad_id);
         request.image = squad.logo;
 
         const toDay = new Date(request.date_init);
@@ -34,42 +38,16 @@ router.post('', authenticateToken, async (req, res) => {
         );
         res.status(201).json(Utils.formatDates(entity));
     } catch (error) {
-        console.error('courses post', error);
-        res.status(409).json({ message: 'Fallo al registrar curso' });
+        return sendError(res, error, 'Fallo al registrar curso');
     }
 });
 router.get('', authenticateToken, async (req, res) => {
     try {
-        const userId = req.user.id;
-        const role = req.user.role;
-        const id = req.query.id;
         const filters = [];
-        if (id) {
-            filters.push(['id', '==', id]);
-        }
-        var entities = [];
-        switch (role) {
-            case 'counter':
-                filters.push(['state', '==', 'active']);
-                entities = await Repository.query(repositoryName, filters);
-                break;
-            case 'coordinator':
-                filters.push(['coordinator_id', '==', userId]);
-                entities = await Repository.query(repositoryName, filters);
-                break;
-            case 'teacher':
-                filters.push(['teacher_id', '==', userId]);
-                filters.push(['state', '==', 'active']);
-                entities = await Repository.query(repositoryName, filters);
-                break;
-            case 'adviser':
-                const today = new Date().toISOString().split('T')[0];
-                filters.push(['state', '==', 'active']);
-                filters.push(['date_init', '>=', today]);
-                entities = await Repository.query(repositoryName, filters);
-                entities = entities.filter(entity => entity.adviser_id === userId);
-                break;
-        }
+        if (req.query.id) filters.push(['id', '==', req.query.id]);
+        if (req.user.scope === 'teacher' || req.user.scope === 'adviser') filters.push(['state', '==', 'active']);
+        if (req.user.scope === 'adviser') filters.push(['date_init', '>=', new Date().toISOString().split('T')[0]]);
+        const entities = await findCourses(req.user, filters);
         entities.sort((a, b) => {
             const teamComparison = String(a.team_id).localeCompare(String(b.team_id));
             if (teamComparison !== 0) {
@@ -83,30 +61,33 @@ router.get('', authenticateToken, async (req, res) => {
         });
         res.status(200).json(entities);
     } catch (error) {
-        console.error('courses get', error);
-        res.status(412).json({ message: 'Fallo al consultar curso' });
+        return sendError(res, error, 'Fallo al consultar curso');
     }
 });
 router.patch('', authenticateToken, async (req, res) => {
     try {
         const id = req.query.id;
-        const squad = await Repository.getById(req.body.squad_id, 'squads');
-        req.body.image = squad.logo;
+        const existing = await courseFor(req.user, id);
+        const patch = new CourseDto(req.body);
+        const merged = { ...existing, ...Object.fromEntries(Object.entries(patch).filter(([k, v]) => v !== undefined)) };
+        const team = await verifyCourseAssignments(req.user, merged);
+        if (team !== existing.team_id || merged.coordinator_id !== existing.coordinator_id) throw error(400, 'No se permite cambiar el equipo o coordinador desde esta operación');
+        if (req.user.scope === 'teacher' && merged.teacher_id !== req.user.id || req.user.scope === 'adviser' && merged.adviser_id !== req.user.id || req.user.scope === 'self') throw error(403, 'No tienes acceso');
+        const squad = await record('squads', merged.squad_id);
+        patch.team_id = team;
+        patch.image = squad.logo;
         const entity = await Repository.update(
-            id, req.body, repositoryName, { user: req.user }
+            id, patch, repositoryName, { user: req.user }
         );
         res.status(200).json(Utils.formatDates(entity));
     } catch (error) {
-        console.error('courses patch', error);
-        res.status(412).json({ message: 'Fallo al actualizar curso' });
+        return sendError(res, error, 'Fallo al actualizar curso');
     }
 });
 router.delete('', authenticateToken, async (req, res) => {
     try {
-        if (req.user.role != 'coordinator') {
-            return res.status(409).json({ message: 'No tienes permiso para eliminar' });
-        }
         const id = req.query.id;
+        await courseFor(req.user, id);
         const students = await Repository.query('students', [
             ['course_id', '==', id]
         ]);
@@ -118,8 +99,7 @@ router.delete('', authenticateToken, async (req, res) => {
         );
         res.status(200).json({ message: 'Curso eliminado correctamente' });
     } catch (error) {
-        console.error('courses patch', error);
-        res.status(412).json({ message: 'Fallo al eliminar curso' });
+        return sendError(res, error, 'Fallo al eliminar curso');
     }
 });
 
@@ -131,26 +111,26 @@ router.get('/availables', async (req, res) => {
             ['date_init', '>=', today]
         ];
         const entities = await Repository.query(repositoryName, filters);
-        res.status(200).json(entities.map(Utils.formatDates));
+        const fields = ['id', 'type', 'name', 'description', 'image', 'date_init', 'date_end', 'cost_quota', 'offer_cost_quota', 'model'];
+        res.json(entities.map(c => Object.fromEntries(fields.filter(k => c[k] !== undefined).map(k => [k, c[k]]))));
     } catch (error) {
-        console.error('courses availables', error);
-        res.status(412).json({ message: 'Fallo al consultar cursos disponibles' });
+        return sendError(res, error, 'Fallo al consultar cursos disponibles');
     }
 });
 router.get('/detail', async (req, res) => {
     try {
         const id = req.query.id;
-        const course = await Repository.getById(id, 'courses');
+        const course = await record('courses', id);
+        if (course.state !== 'active' || String(course.date_init) < new Date().toISOString().split('T')[0]) throw error(404, 'Curso no disponible');
         const content = await Repository.getById(course.content_id, 'contents');
         const adviser = await Repository.getById(course.adviser_id, 'users');
 
         res.status(200).json({
-            modules: content.modules,
-            adviser: adviser
+            modules: (content.modules || []).map(({ id, name, description, topics }) => ({ id, name, description, topics: (topics || []).map(({ id, name, description }) => ({ id, name, description })) })),
+            adviser: { first_name: adviser.first_name, last_name: adviser.last_name, second_last_name: adviser.second_last_name, phone: adviser.phone }
         });
     } catch (error) {
-        console.error('courses detail', error);
-        res.status(412).json({ message: 'Fallo al consultar detalles del curso' });
+        return sendError(res, error, 'Fallo al consultar detalles del curso');
     }
 });
 
@@ -158,7 +138,8 @@ router.get('/detail', async (req, res) => {
 router.get('/student', authenticateToken, async (req, res) => {
     try {
         const studentId = req.query.student_id;
-        const student = await Repository.getById(studentId, 'students');
+        const student = await studentFor(req.user, studentId);
+        if (!isAdmin(req.user) && student.user_id !== req.user.id) throw error(403, 'Inscripción ajena');
         const course = await Repository.getById(student.course_id, 'courses');
         const content = await Repository.getById(course.content_id, 'contents');
         const user = await Repository.getById(student.user_id, 'users');
@@ -182,17 +163,23 @@ router.get('/student', authenticateToken, async (req, res) => {
             }
         });
     } catch (error) {
-        console.error('courses student', error);
-        res.status(412).json({ message: 'Fallo al consultar el alumno' });
+        return sendError(res, error, 'Fallo al consultar el alumno');
     }
 });
 router.patch('/change', authenticateToken, async (req, res) => {
     try {
         const courseOriginId = req.query.course_origin_id;
         const courseDestinationId = req.query.course_destination_id;
+        const origin = await courseFor(req.user, courseOriginId);
+        const destination = await courseFor(req.user, courseDestinationId);
+        if (origin.team_id !== destination.team_id || origin.id === destination.id) throw error(400, 'Cursos no válidos');
         const entity = await Repository.query('students', [['course_id', '==', courseOriginId]]);
         for (const student of entity) {
             student.course_id = courseDestinationId;
+            student.team_id = destination.team_id;
+            student.coordinator_id = destination.coordinator_id;
+            student.adviser_id = destination.adviser_id;
+            student.course_name = destination.name;
             await Repository.update(student.id, student, 'students');
         }
         await Repository.update(courseOriginId, { state: 'inactive' }, 'courses');
@@ -200,8 +187,7 @@ router.patch('/change', authenticateToken, async (req, res) => {
             message: 'Estudiantes transferidos correctamente'
         });
     } catch (error) {
-        console.error('courses change', error);
-        res.status(412).json({ message: 'Fallo la migracion' });
+        return sendError(res, error, 'Fallo la migracion');
     }
 });
 

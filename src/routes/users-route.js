@@ -1,173 +1,144 @@
 const express = require('express');
 const router = express.Router();
 const bcrypt = require('bcrypt');
+const { randomBytes } = require('crypto');
 const multer = require('multer');
-const upload = multer({ storage: multer.memoryStorage() });
-const csv = require("csv-parser");
-const { Readable } = require("stream");
-const Utils = require('../config/utils.js');
-const jwt = require('jsonwebtoken');
-const Repository = require('../repositories/repository.js');
-const UserDto = require('../dto/user-dto.js');
-const StudentDto = require('../dto/student-dto.js');
-const authenticateToken = require('../config/auth-middleware.js');
+const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 5 * 1024 * 1024 } });
+const csv = require('csv-parser');
+const { Readable } = require('stream');
+const Repository = require('../repositories/repository');
+const UserDto = require('../dto/user-dto');
+const StudentDto = require('../dto/student-dto');
+const authenticateToken = require('../config/auth-middleware');
+const session = require('../security/session');
+const { isAdmin, validId, uniqueIds, ensureTeam, userFor, findStudents, courseFor, publicUser, record, error, sendError } = require('../security/access');
 
+const { scopes } = require('../security/permissions');
 const repositoryName = 'users';
-
+const profileFields = ['first_name', 'last_name', 'second_last_name', 'curp', 'phone', 'email', 'image'];
+const pick = (obj, fields) => Object.fromEntries(fields.filter(k => Object.hasOwn(obj, k)).map(k => [k, obj[k]]));
+const responseUser = (entity, actor) => Repository.formatDates({
+    ...publicUser(entity), ...(isAdmin(actor) ? { access_team_ids: uniqueIds(entity.access_team_ids) } : {})
+});
+async function validateAssignedRole(actor, role) {
+    if (role === 'admin' || !validId(role)) throw error(403, 'No se puede asignar este rol');
+    const target = await record('roles', role);
+    if (target.state !== 'active' || !isAdmin(actor) && !actor.manageable_roles.includes(role)) throw error(403, 'No puedes asignar este rol');
+}
 router.post('', authenticateToken, async (req, res) => {
     try {
-        req.body.password = await bcrypt.hash(req.body.password, 10);
-        const request = new UserDto(req.body);
-
-        const nickName = await Repository.validUnique('nick_name', request.nick_name);
-        if (!nickName.valid) {
-            throw new Error(nickName.message);
+        const body = req.body || {};
+        await validateAssignedRole(req.user, body.role);
+        const teamId = body.team_id || req.user.team_id;
+        ensureTeam(req.user, teamId);
+        await record('teams', teamId);
+        if (!session.validPassword(body.password) || typeof body.nick_name !== 'string' || !body.nick_name.trim()) throw error(400, 'Usuario y contraseña válidos requeridos (mínimo 8 caracteres)');
+        const nickName = body.nick_name.trim();
+        const unique = await Repository.validUnique('nick_name', nickName);
+        if (!unique.valid) throw error(409, 'El nombre de usuario ya existe');
+        if (body.curp) {
+            const same = await Repository.query('users', [['curp', '==', body.curp.trim()], ['role', '==', body.role]], null, 1);
+            if (same.length) throw error(409, 'El CURP ya está registrado');
         }
-        const curp = await Repository.query('users', [
-            ['curp', '==', request.curp],
-            ['role', '==', request.role]
-        ]);
-        if (curp.length > 0) {
-            throw new Error(`El CURP ${request.curp} ya está registrado para el rol ${request.role} nick_name ${curp[0].nick_name}`);
-        }
-        if (!request.team_id) {
-            const user = await Repository.getById(req.user.id, repositoryName);
-            request.team_id = user.team_id;
-        }
-        const entity = await Repository.create(
-            request, repositoryName, { user: req.user }
-        );
-        res.status(201).json(Utils.formatDates(entity));
-    } catch (error) {
-        console.error('users post', error);
-        res.status(409).json({ message: 'Fallo al registrar usuario' });
-    }
+        const data = new UserDto({ ...pick(body, profileFields), nick_name: nickName, password: await bcrypt.hash(body.password, 10), role: body.role, team_id: teamId, state: 'active', access_team_ids: [] });
+        const entity = await Repository.create(data, repositoryName, { user: req.user });
+        return res.status(201).json(responseUser(entity, req.user));
+    } catch (e) { return sendError(res, e, 'Fallo al registrar usuario'); }
 });
 router.get('', authenticateToken, async (req, res) => {
     try {
-        const id = req.user.id;
-        const state = req.query.state;
-        const role = req.query.role;
-        var entities;
-        if (role || state) {
-            const filters = [];
-            if (state) {
-                filters.push(['state', '==', state]);
-            }
+        const { id, role, state, scope } = req.query;
+        if (scope !== undefined && !scopes.includes(scope)) throw error(400, 'Alcance no válido');
+        if (id) return res.json([responseUser(await userFor(req.user, id), req.user)]);
+        if (!role && !state && scope === undefined && req.query.all !== 'true') return res.json([responseUser(await record('users', req.user.id), req.user)]);
+        if (req.user.scope === 'self') throw error(403, 'No puedes consultar otros usuarios');
+        const filters = [];
+        if (role) filters.push(['role', '==', role]);
+        if (state) filters.push(['state', '==', state]);
+        let data;
+        if (scope !== undefined) {
+            // Resolver roles primero y limitar las lecturas de Firestore a esos roles.
+            const scopedRoles = await Repository.query('roles', [['scope', '==', scope]]);
+            const ids = [...new Set(scopedRoles.map(r => r.id).filter(validId))];
+            if (role && !ids.includes(role) || !ids.length) return res.json([]);
             if (role) {
-                filters.push(['role', '==', role]);
+                data = isAdmin(req.user)
+                    ? await Repository.query('users', filters)
+                    : await Repository.queryInChunks('users', 'team_id', req.user.team_ids, filters);
+            } else if (isAdmin(req.user)) {
+                data = await Repository.queryInChunks('users', 'role', ids, filters);
+            } else {
+                // Evitar combinar dos filtros in: siempre filtramos los equipos antes de leer.
+                data = [];
+                for (const roleId of ids) {
+                    data.push(...await Repository.queryInChunks('users', 'team_id', req.user.team_ids, [...filters, ['role', '==', roleId]]));
+                }
             }
-            entities = await Repository.query(repositoryName, filters);
         } else {
-            const entity = await Repository.getById(id, repositoryName);
-            entities = entity ? [entity] : [];
+            data = isAdmin(req.user) ? await Repository.query('users', filters) : await Repository.queryInChunks('users', 'team_id', req.user.team_ids, filters);
         }
-        res.status(200).json(entities.map(Utils.formatDates));
-    } catch (error) {
-        console.error('users get', error);
-        res.status(412).json({ message: 'Fallo al consultar usuario' });
-    }
+        if (!isAdmin(req.user)) {
+            data = data.filter(u => u.role !== 'admin');
+            if (req.user.scope !== 'team' && (scope === undefined || scope === 'self')) {
+                const [scopedStudents, selfRoles] = await Promise.all([findStudents(req.user), Repository.query('roles', [['scope', '==', 'self']])]);
+                const scopedIds = new Set(scopedStudents.map(s => s.user_id));
+                const studentRoles = new Set(selfRoles.map(r => r.id));
+                data = data.filter(u => !studentRoles.has(u.role) || scopedIds.has(u.id));
+            }
+        }
+        return res.json(data.map(u => responseUser(u, req.user)));
+    } catch (e) { return sendError(res, e, 'Fallo al consultar usuario'); }
 });
 router.patch('', authenticateToken, async (req, res) => {
     try {
         const id = req.query.id;
-        const entity = await Repository.update(
-            id, new UserDto(req.body), repositoryName, { user: req.user }
-        );
-        res.status(200).json(Utils.formatDates(entity));
-    } catch (error) {
-        console.error('users patch', error);
-        res.status(412).json({ message: 'Fallo al actualizar usuario' });
-    }
+        const own = id === req.user.id;
+        const target = await userFor(req.user, id, !own);
+        const fields = own ? profileFields : [...profileFields, 'state'];
+        const forbidden = Object.keys(req.body || {}).filter(k => !fields.includes(k));
+        if (forbidden.length) throw error(400, 'Campos no permitidos: ' + forbidden.join(', '));
+        if (target.role === 'admin' && !own) throw error(403, 'El administrador está protegido');
+        const patch = pick(req.body, fields);
+        if (patch.state && !['active', 'inactive'].includes(patch.state)) throw error(400, 'Estado no válido');
+        const entity = await Repository.update(id, patch, repositoryName, { user: req.user });
+        return res.json(responseUser(entity, req.user));
+    } catch (e) { return sendError(res, e, 'Fallo al actualizar usuario'); }
 });
-
-router.post('/login', async (req, res) => {
-    const { nick_name, password } = req.body;
+router.patch('/access', authenticateToken, async (req, res) => {
     try {
-        const query = await Repository.query('users', [['nick_name', '==', nick_name]]);
-        if (!query) {
-            res.status(401).json({ message: 'user not found' });
-        }
-        const user = query[0];
-        const validPassword = await bcrypt.compare(password, user.password);
-        if (!validPassword) {
-            res.status(401).json({ message: 'Invalid credentials' });
-        }
-        const token = jwt.sign(
-            {
-                id: user.id,
-                role: user.role,
-                team_id: user.team_id,
-                first_name: user.first_name
-            },
-            process.env.JWT_SECRET,
-            {
-                expiresIn: '8h'
-            }
-        );
-        res.cookie('token', token, {
-            httpOnly: true,
-            secure: process.env.ENVIRONMENT === 'production',
-            sameSite: process.env.ENVIRONMENT === 'production' ? 'none' : 'lax',
-            maxAge: 8 * 60 * 60 * 1000,
-            path: '/'
-        });
-        res.status(200).json({ role: user.role, user_id: user.id, team_id: user.team_id });
-    } catch (error) {
-        console.error('users login', error);
-        res.status(500).json({ message: 'Fallo al iniciar sesión' });
-    }
+        const target = await record('users', req.query.id);
+        if (target.role === 'admin' || target.id === req.user.id) throw error(403, 'El administrador está protegido');
+        const body = req.body || {};
+        if (Object.keys(body).some(k => !['role', 'team_id', 'access_team_ids'].includes(k))) throw error(400, 'Campo no permitido');
+        const role = body.role ?? target.role;
+        await validateAssignedRole(req.user, role);
+        const teamId = body.team_id ?? target.team_id;
+        if (!validId(teamId)) throw error(400, 'Equipo no válido');
+        if (body.access_team_ids !== undefined && (!Array.isArray(body.access_team_ids) || body.access_team_ids.some(id => !validId(id)))) throw error(400, 'Equipos adicionales no válidos');
+        const extras = uniqueIds(body.access_team_ids ?? target.access_team_ids).filter(id => id !== teamId);
+        await Promise.all([teamId, ...extras].map(id => record('teams', id)));
+        const updated = await Repository.update(target.id, { role, team_id: teamId, access_team_ids: extras }, 'users', { user: req.user, description: 'access updated' });
+        return res.json(responseUser(updated, req.user));
+    } catch (e) { return sendError(res, e, 'Fallo al actualizar acceso'); }
 });
-router.post('/logout', (req, res) => {
-    res.clearCookie('token', {
-        httpOnly: true,
-        secure: process.env.ENVIRONMENT === 'production',
-        sameSite: process.env.ENVIRONMENT === 'production' ? 'none' : 'lax',
-        path: '/'
-    });
-    return res.status(200).json({
-        message: 'Sesión cerrada correctamente'
-    });
-});
-router.post('/password', authenticateToken, async (req, res) => {
-    const { new_password } = req.body;
-    try {
-        const pass = await bcrypt.hash(new_password, 10);
-        const user = await Repository.getById(req.user.id, repositoryName);
-        user.password = pass;
-        await Repository.update(
-            user.id, user, repositoryName,
-            { user: req.user, description: 'change password' }
-        );
-        res.status(200).json({ role: user.role, user_id: user.id, message: 'Contraseña actualizada' });
-    } catch (error) {
-        console.error('users password', error);
-        res.status(500).json({ message: 'Fallo al actualizar contraseña' });
-    }
-});
+router.post('/login', session.login);
+router.post('/logout', session.logout);
+router.post('/password', authenticateToken, session.password);
 router.post('/reset-password', authenticateToken, async (req, res) => {
-    const { user_id, nick_name } = req.body;
     try {
-        if (req.user.role != 'coordinator') {
-            res.status(409).json({ message: 'Sin autorizacion' });
-        }
-        const pass = await bcrypt.hash(nick_name, 10);
-        const user = await Repository.getById(user_id, repositoryName);
-        user.password = pass;
-        await Repository.update(
-            user_id, user, repositoryName,
-            { user: req.user, description: 'reset password' }
-        );
-        res.status(200).json({ role: user.role, user_id: user.id });
-    } catch (error) {
-        console.error('users password', error);
-        res.status(500).json({ message: 'Fallo al actualizar contraseña' });
-    }
+        const target = await userFor(req.user, req.body.user_id, true);
+        if (target.role === 'admin') throw error(403, 'El administrador está protegido');
+        const temporary = randomBytes(12).toString('base64url');
+        await Repository.update(target.id, { password: await bcrypt.hash(temporary, 10), auth_version: (target.auth_version || 0) + 1 }, 'users', { user: req.user, description: 'reset password' });
+        return res.json({ user_id: target.id, temporary_password: temporary, message: 'Contraseña restablecida' });
+    } catch (e) { return sendError(res, e, 'Fallo al restablecer contraseña'); }
 });
 router.post("/import/students", authenticateToken, upload.single("reqFile"), async (req, res) => {
     try {
+        if (!req.file) throw error(400, "Archivo requerido");
         const rows = [];
-        const course = await Repository.getById(req.body.course_id, "courses");
+        const course = await courseFor(req.user, req.body.course_id);
+        if (!isAdmin(req.user) && !req.user.manageable_roles.includes("student")) throw error(403, "No puedes registrar alumnos");
         const content = await Repository.getById(course.content_id, "contents");
 
         Readable
@@ -176,6 +147,7 @@ router.post("/import/students", authenticateToken, upload.single("reqFile"), asy
             .on("data", row => rows.push(row))
             .on("end", async () => {
                 let created = 0;
+                const credentials = [];
                 const errors = [];
 
                 for (const [index, row] of rows.entries()) {
@@ -189,9 +161,10 @@ router.post("/import/students", authenticateToken, upload.single("reqFile"), asy
                             });
                             continue;
                         }
+                        const temporary = randomBytes(12).toString('base64url');
                         const userDto = new UserDto({
                             nick_name: nickName,
-                            password: await bcrypt.hash(nickName, 10),
+                            password: await bcrypt.hash(temporary, 10),
                             role: "student",
                             first_name: row.firstName,
                             last_name: row.lastName,
@@ -201,7 +174,7 @@ router.post("/import/students", authenticateToken, upload.single("reqFile"), asy
                             email: row.email,
                             image: "",
                             state: "active",
-                            team_id: req.body.team_id
+                            team_id: course.team_id
                         })
                         const user = await Repository.create(userDto, "users");
 
@@ -209,6 +182,7 @@ router.post("/import/students", authenticateToken, upload.single("reqFile"), asy
                             school_id: "",
                             user_id: user.id,
                             course_id: course.id,
+                            team_id: course.team_id,
                             adviser_id: course.adviser_id,
                             coordinator_id: course.coordinator_id,
                             image: course.image,
@@ -225,6 +199,7 @@ router.post("/import/students", authenticateToken, upload.single("reqFile"), asy
                         })
                         await Repository.create(studentDto, "students");
                         created++;
+                        credentials.push({ nick_name: nickName, temporary_password: temporary });
                     } catch (error) {
                         console.error('import student:', error);
                         errors.push({
@@ -236,12 +211,12 @@ router.post("/import/students", authenticateToken, upload.single("reqFile"), asy
                 res.json({
                     total: rows.length,
                     created,
+                    credentials,
                     errors
                 });
             });
     } catch (error) {
-        console.error('users import students:', error);
-        res.status(500).json({ message: 'Fallo al importar alumnos' });
+        return sendError(res, error, 'Fallo al importar alumnos');
     }
 });
 function generateNickName(firstName, lastName, secondLastName, curp) {

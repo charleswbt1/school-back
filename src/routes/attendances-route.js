@@ -6,13 +6,20 @@ const Repository = require('../repositories/repository.js');
 const AttendanceDto = require('../dto/attendance-dto.js');
 
 const repositoryName = 'attendances';
+const { courseFor, findCourses, record, error: accessError, sendError } = require('../security/access');
 
 router.post('', authenticateToken, async (req, res) => {
     try {
         const { course_id, date, attendances } = req.body;
+        const course = await courseFor(req.user, course_id);
+        if (!Array.isArray(attendances) || !/^\d{4}-\d{2}-\d{2}$/.test(date)) throw accessError(400, 'Asistencia no válida');
+        const students = await Repository.query('students', [['course_id', '==', course_id], ['state', '==', 'active']]);
+        const validIds = new Set(students.map(s => s.user_id));
         const results = await Promise.allSettled(
             attendances.map(async attendance => {
+                if (!validIds.has(attendance.user_id)) throw accessError(403, 'Alumno fuera del curso');
                 const data = {
+                    team_id: course.team_id,
                     ...attendance,
                     course_id,
                     date
@@ -78,11 +85,7 @@ router.post('', authenticateToken, async (req, res) => {
         };
         return res.status(200).json(response);
     } catch (error) {
-        console.error('attendances post:', error);
-        return res.status(412).json({
-            success: false,
-            message: 'Fallo al registrar asistencias'
-        });
+        return sendError(res, error, 'Fallo al registrar asistencias');
     }
 });
 router.get('', authenticateToken, async (req, res) => {
@@ -93,8 +96,10 @@ router.get('', authenticateToken, async (req, res) => {
         const userId = req.query.user_id;
         var entities;
         if (id) {
-            const entity = await Repository.getById(id, repositoryName);
-            entities = entity ? [entity] : [];
+            const entity = await record(repositoryName, id);
+            await courseFor(req.user, entity.course_id);
+            if (req.user.scope === 'self' && entity.user_id !== req.user.id) throw accessError(403, 'Asistencia fuera de alcance');
+            entities = [entity];
         } else {
             const filters = [];
             if (courseId) {
@@ -106,12 +111,13 @@ router.get('', authenticateToken, async (req, res) => {
             if (date) {
                 filters.push(['date', '==', date]);
             }
-            entities = await Repository.query(repositoryName, filters);
+            const courses = courseId ? [await courseFor(req.user, courseId)] : await findCourses(req.user);
+            if (req.user.scope === 'self') filters.push(['user_id', '==', req.user.id]);
+            entities = await Repository.queryInChunks(repositoryName, 'course_id', courses.map(c => c.id), filters.filter(([field]) => field !== 'course_id'));
         }
         res.status(200).json(entities.map(Utils.formatDates));
     } catch (error) {
-        console.error('attendances get', error);
-        res.status(412).json({ message: 'Fallo al consultar asistencia' });
+        return sendError(res, error, 'Fallo al consultar asistencia');
     }
 });
 

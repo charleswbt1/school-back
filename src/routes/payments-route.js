@@ -8,6 +8,8 @@ const PaymentDto = require('../dto/payment-dto.js');
 router.post('/account', authenticateToken, async (req, res) => {
     try {
         const { school_id, school_email } = req.body;
+        ensureTeam(req.user, school_id);
+        await record('teams', school_id);
         if (!school_email || !school_id) {
             throw new Error(`campos faltantes`)
         }
@@ -46,9 +48,12 @@ router.post('/account', authenticateToken, async (req, res) => {
 router.post('/checkout', authenticateToken, async (req, res) => {
     try {
         const { student_id, amount, year, month, type } = req.body;
-        const student = await Repository.getById(student_id, 'students');
+        const student = await studentFor(req.user, student_id);
+        if (student.user_id !== req.user.id && !isAdmin(req.user)) throw accessError(403, 'No tienes acceso al pago');
         const user = await Repository.getById(student.user_id, 'users');
-        const team = await Repository.getById(user.team_id, 'teams');
+        const course = await record('courses', student.course_id);
+        const team = await record('teams', course.team_id);
+        if (!Number.isFinite(Number(amount)) || Number(amount) <= 0) throw accessError(400, 'Importe inválido');
 
         const amountInCents = Math.round(Number(amount) * 100);
         const platformFeePercentage = 0.04;
@@ -83,6 +88,7 @@ router.post('/checkout', authenticateToken, async (req, res) => {
             stripe_id: session.id,
             stripe_data: session,
             student_id: student_id,
+            team_id: course.team_id,
             amount: Number(amount),
             year: year,
             month: month,
@@ -91,19 +97,17 @@ router.post('/checkout', authenticateToken, async (req, res) => {
         await Repository.create(payment, 'payments');
         res.json({ url: session.url });
     } catch (error) {
-        console.error('payment checkout', error);
-        res.status(500).json(error);
+        return sendError(res, error, 'Fallo al iniciar pago');
     }
 });
 
 router.get('/info', authenticateToken, async (req, res) => {
-    const account = await stripe.accounts.retrieve("acct_1TyxJ875gm7xWle1");
-    console.log(account.capabilities);
-    console.log(account.charges_enabled);
-    console.log(account.payouts_enabled);
-    console.log(account.details_submitted);
-    console.log(account.controller);
-    res.json(account);
+    try {
+        const team = await record('teams', req.query.team_id || req.user.team_id);
+        ensureTeam(req.user, team.id);
+        const account = await stripe.accounts.retrieve(team.stripe_id);
+        return res.json({ charges_enabled: account.charges_enabled, payouts_enabled: account.payouts_enabled, capabilities: account.capabilities });
+    } catch (e) { return sendError(res, e); }
 });
 
 module.exports = router;
