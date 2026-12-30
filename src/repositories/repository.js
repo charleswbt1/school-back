@@ -27,7 +27,7 @@ class Repository {
         }
     }
 
-    async query(collectionName, filters = [], orderBy = null, limit = null) {
+    async query(collectionName, filters = [], orderBy = null, limit = null, fields = []) {
         try {
             let ref = this.getCollection(collectionName);
 
@@ -41,6 +41,7 @@ class Repository {
                 ref = ref.limit(limit);
             }
 
+            if (fields.length) ref = ref.select(...fields);
             const snapshot = await ref.get();
             return snapshot.docs.map(doc => ({
                 ...doc.data(),
@@ -63,7 +64,7 @@ class Repository {
         return snapshot.docs.map(doc => ({ ...doc.data(), id: doc.id }));
     }
 
-    async queryInChunks(collectionName, field, values = [], filters = []) {
+    async queryInChunks(collectionName, field, values = [], filters = [], fields = []) {
         try {
             const uniqueValues = [...new Set(values)].filter(
                 value => value !== null &&
@@ -79,16 +80,17 @@ class Repository {
                 chunks.push(uniqueValues.slice(i, i + chunkSize));
             }
 
-            const results = await Promise.all(
-                chunks.map(chunk =>
+            const results = [];
+            // Límite de concurrencia para no saturar Firestore ni la memoria de Cloud Run.
+            for (let i = 0; i < chunks.length; i += 8) {
+                const batch = await Promise.all(chunks.slice(i, i + 8).map(chunk =>
                     this.query(collectionName, [
-                        [field, 'in', chunk],
-                        ...filters
-                    ])
-                )
-            );
-
-            return results.flat();
+                        [field, 'in', chunk], ...filters
+                    ], null, null, fields)
+                ));
+                for (const rows of batch) for (const row of rows) results.push(row);
+            }
+            return results;
         } catch (error) {
             console.error(`Error querying chunks ${collectionName}:`, error);
             throw new Error(`Error al consultar chunks ${collectionName}: ${error.message}`);
@@ -156,6 +158,26 @@ class Repository {
             console.error(`Error updating ${collectionName} ${id}:`, error);
             throw new Error(`Error al actualizar ${collectionName} ${id}: ${error.message}`);
         }
+    }
+
+    // Mutación atómica de los datos internos de seguridad del usuario.
+    // El callback es síncrono y sin efectos secundarios (Firestore puede reintentar).
+    async mutateUserSecurity(id, transform, trace = null) {
+        const ref = this.getCollection('users').doc(id);
+        const outcome = await getDb().runTransaction(async tx => {
+            const snapshot = await tx.get(ref);
+            const user = snapshot.exists ? { ...snapshot.data(), id: snapshot.id } : null;
+            const { patch, result } = transform(user);
+            if (patch) {
+                const allowed = new Set(['active_sessions', 'login_guard', 'auth_version', 'password', 'updatedAt']);
+                if (Object.keys(patch).some(key => !allowed.has(key))) throw new Error('Campo interno no autorizado');
+                if (!user) throw new Error('Usuario no encontrado');
+                tx.update(ref, patch);
+            }
+            return { result, changed: !!patch };
+        });
+        if (outcome.changed && trace) await this.saveAudit(trace, 'users', 'update', id);
+        return outcome.result;
     }
 
     async delete(id, collectionName, trace = null) {

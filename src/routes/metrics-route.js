@@ -2,7 +2,7 @@ const express = require('express');
 const router = express.Router();
 const authenticateToken = require('../config/auth-middleware.js');
 const Repository = require('../repositories/repository.js');
-const { findCourses, isAdmin } = require('../security/access');
+const { findCourses, findUsersByRoles, isAdmin, validId } = require('../security/access');
 
 router.get('/dashboard', authenticateToken, async (req, res) => {
     try {
@@ -21,56 +21,85 @@ router.get('/dashboard', authenticateToken, async (req, res) => {
         }
         const isHistoricalPeriod = selectedPeriod < getCurrentPeriod();
 
-        // Respeta el alcance efectivo: equipo principal + equipos adicionales.
-        // El equipo del curso es la pertenencia institucional del registro.
-        const allCourses = await findCourses(req.user);
+        const actor = req.user;
+        const admin = isAdmin(actor);
+        const fullTeamScope = admin || actor.scope === 'team';
+        const courseFields = ['name', 'team_id', 'coordinator_id', 'year', 'month', 'state'];
+        const coordinatorFields = ['first_name', 'last_name', 'second_last_name', 'team_id', 'role', 'state'];
+        const teamFields = ['name', 'logo', 'state'];
+        const studentFields = ['course_id', 'coordinator_id', 'team_id', 'user_id', 'state', 'payments'];
+
+        // El catálogo de roles y el alcance determinan la población de coordinadores.
+        // Se consulta en paralelo con los cursos y se proyectan solamente campos útiles.
+        const coursesPromise = findCourses(actor, [], courseFields);
+        const rosterPromise = fullTeamScope
+            ? Repository.query('roles', [['scope', '==', 'coordinator']], null, null, ['scope'])
+                .then(roles => findUsersByRoles(actor, ['coordinator', ...roles.map(r => r.id)], [], coordinatorFields))
+            : actor.scope === 'coordinator'
+                ? Repository.queryInChunks('users', 'id', [actor.id], [], coordinatorFields)
+                : Promise.resolve([]);
+        const [allCourses, roster] = await Promise.all([coursesPromise, rosterPromise]);
         const courses = allCourses.filter(course => {
             const coursePeriod = getPeriod(course.year, course.month);
-            return coursePeriod === null || coursePeriod <= selectedPeriod;
+            return (admin || actor.team_ids.includes(course.team_id)) &&
+                (coursePeriod === null || coursePeriod <= selectedPeriod);
         });
-        const teamIds = req.user.scope === 'team'
-            ? req.user.team_ids
-            : [...new Set(allCourses.map(c => c.team_id).filter(Boolean))];
-        const coordinatorIds = [...new Set(courses.map(c => c.coordinator_id).filter(Boolean))];
+        const allowedTeams = new Set(actor.team_ids || []);
+        const teamIds = actor.scope === 'team' ? [...allowedTeams] :
+            [...new Set([
+                ...allCourses.map(c => c.team_id),
+                ...(actor.scope === 'coordinator' ? [actor.team_id] : [])
+            ].filter(id => validId(id) && allowedTeams.has(id)))];
+        const coordinatorMap = new Map(roster.map(c => [c.id, c]));
+        const missingIds = [...new Set(courses.map(c => c.coordinator_id).filter(validId))]
+            .filter(id => !coordinatorMap.has(id));
         const courseIds = courses.map(c => c.id);
-        const [teams, coordinators, students] = await Promise.all([
-            isAdmin(req.user) ? Repository.query('teams') : Repository.queryInChunks('teams', 'id', teamIds),
-            Repository.queryInChunks('users', 'id', coordinatorIds),
-            Repository.queryInChunks('students', 'course_id', courseIds)
+        const studentFilters = actor.scope === 'self' ? [['user_id', '==', actor.id]] : [];
+        const [teams, additionalCoordinators, students] = await Promise.all([
+            admin ? Repository.query('teams', [], null, null, teamFields) : Repository.queryInChunks('teams', 'id', teamIds, [], teamFields),
+            Repository.queryInChunks('users', 'id', missingIds, [], coordinatorFields),
+            Repository.queryInChunks('students', 'course_id', courseIds, studentFilters, studentFields)
         ]);
-        const coordinatorMap = new Map(coordinators.map(c => [c.id, c]));
+        for (const coordinator of additionalCoordinators) coordinatorMap.set(coordinator.id, coordinator);
+        const rosterByTeam = groupBy(roster, 'team_id');
         const coursesByTeam = groupBy(courses, 'team_id');
         const studentsByCourse = groupBy(students, 'course_id');
-        const dashboard = teams.filter(team => isAdmin(req.user) || teamIds.includes(team.id)).map(team => {
+        const dashboard = teams.filter(team => admin || teamIds.includes(team.id)).map(team => {
             const coordinatorsByCourse = groupBy(coursesByTeam.get(team.id) || [], 'coordinator_id');
+            // Incluir también a los coordinadores sin cursos del periodo (o sin cursos en absoluto).
+            // Una referencia desde un curso de otro equipo se conserva en ese equipo del curso.
+            for (const coordinator of rosterByTeam.get(team.id) || []) {
+                if (!coordinatorsByCourse.has(coordinator.id)) coordinatorsByCourse.set(coordinator.id, []);
+            }
+            const coordinators = [...coordinatorsByCourse].map(([coordinatorId, coordinatorCourses]) => {
+                const coordinator = coordinatorMap.get(coordinatorId);
+                return {
+                    coordinator_id: coordinatorId ?? null,
+                    coordinator_name: coordinator ? fullName(coordinator) || 'Sin nombre' : 'Sin coordinador',
+                    coordinator_state: coordinator?.state ?? null,
+                    courses: coordinatorCourses.map(course => {
+                        const courseStudents = (studentsByCourse.get(course.id) || []).filter(student =>
+                            student.team_id === course.team_id &&
+                            student.coordinator_id === course.coordinator_id &&
+                            (actor.scope !== 'self' || student.user_id === actor.id)
+                        );
+                        return {
+                            course_id: course.id,
+                            course_name: course.name,
+                            status: course.state,
+                            year: course.year,
+                            month: course.month,
+                            ...calculateMetrics(courseStudents, selectedYear, selectedMonth, isHistoricalPeriod)
+                        };
+                    })
+                };
+            }).sort((a, b) => a.coordinator_name.localeCompare(b.coordinator_name, 'es', { sensitivity: 'base' }));
             return {
                 team_id: team.id,
                 team_name: team.name,
                 team_logo: team.logo || null,
                 team_state: team.state,
-                coordinators: [...coordinatorsByCourse].map(([coordinatorId, coordinatorCourses]) => {
-                    const coordinator = coordinatorMap.get(coordinatorId);
-                    return {
-                        coordinator_id: coordinatorId,
-                        coordinator_name: coordinator ? fullName(coordinator) : 'Sin coordinador',
-                        coordinator_state: coordinator?.state ?? null,
-                        courses: coordinatorCourses.map(course => {
-                            const courseStudents = (studentsByCourse.get(course.id) || []).filter(student =>
-                                student.team_id === course.team_id &&
-                                student.coordinator_id === course.coordinator_id &&
-                                (req.user.scope !== 'self' || student.user_id === req.user.id)
-                            );
-                            return {
-                                course_id: course.id,
-                                course_name: course.name,
-                                status: course.state,
-                                year: course.year,
-                                month: course.month,
-                                ...calculateMetrics(courseStudents, selectedYear, selectedMonth, isHistoricalPeriod)
-                            };
-                        })
-                    };
-                })
+                coordinators
             };
         });
 

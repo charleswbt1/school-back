@@ -11,7 +11,7 @@ const UserDto = require('../dto/user-dto');
 const StudentDto = require('../dto/student-dto');
 const authenticateToken = require('../config/auth-middleware');
 const session = require('../security/session');
-const { isAdmin, validId, uniqueIds, ensureTeam, userFor, findStudents, courseFor, publicUser, record, error, sendError } = require('../security/access');
+const { isAdmin, validId, uniqueIds, ensureTeam, userFor, findStudents, findUsersByRoles, courseFor, publicUser, record, error, sendError } = require('../security/access');
 
 const { scopes } = require('../security/permissions');
 const repositoryName = 'users';
@@ -102,24 +102,17 @@ router.get('/directory', authenticateToken, async (req, res) => {
         if (role !== undefined && !validId(role)) throw error(400, 'Rol no válido');
         if (state !== undefined && !['active', 'inactive'].includes(state)) throw error(400, 'Estado no válido');
         const [catalog, teams] = await Promise.all([
-            Repository.query('roles'),
-            isAdmin(actor) ? Repository.query('teams') : Repository.queryInChunks('teams', 'id', actor.team_ids)
+            Repository.query('roles', [], null, null, ['name', 'scope']),
+            isAdmin(actor) ? Repository.query('teams', [], null, null, ['name']) : Repository.queryInChunks('teams', 'id', actor.team_ids, [], ['name'])
         ]);
         const roles = catalog.filter(r => validId(r.id) && r.id !== 'admin' && scopes.includes(r.scope) && r.scope !== 'self')
             .map(r => ({ id: r.id, name: r.name || r.id, scope: r.scope }));
         if (isAdmin(actor)) roles.push({ id: 'admin', name: 'Administrador', scope: 'global' });
         const ids = roles.filter(r => !role || r.id === role).map(r => r.id);
         const filters = state ? [['state', '==', state]] : [];
-        let users = [];
-        if (isAdmin(actor)) {
-            if (team_id) filters.push(['team_id', '==', team_id]);
-            users = await Repository.queryInChunks('users', 'role', ids, filters);
-        } else {
-            for (const roleId of ids) {
-                users.push(...await Repository.queryInChunks('users', 'team_id', team_id ? [team_id] : actor.team_ids,
-                    [...filters, ['role', '==', roleId]]));
-            }
-        }
+        const userFields = ['nick_name', 'role', 'first_name', 'last_name', 'second_last_name', 'curp', 'phone', 'email', 'image', 'state', 'team_id', 'createdAt', 'updatedAt'];
+        if (isAdmin(actor)) userFields.push('access_team_ids');
+        const users = await findUsersByRoles(actor, ids, filters, userFields, team_id || null);
         return res.json({
             users: users.filter(u => ids.includes(u.role) && (isAdmin(actor) || actor.team_ids.includes(u.team_id)) && (!team_id || u.team_id === team_id))
                 .map(u => responseUser(u, actor)),
@@ -138,7 +131,8 @@ router.patch('', authenticateToken, async (req, res) => {
         if (forbidden.length) throw error(400, 'Campos no permitidos: ' + forbidden.join(', '));
         if (target.role === 'admin' && !own) throw error(403, 'El administrador está protegido');
         const patch = pick(req.body, fields);
-        if (patch.state && !['active', 'inactive'].includes(patch.state)) throw error(400, 'Estado no válido');
+        if (Object.hasOwn(patch, 'state') && !['active', 'inactive'].includes(patch.state)) throw error(400, 'Estado no válido');
+        if (patch.state === 'inactive') patch.active_sessions = [];
         const entity = await Repository.update(id, patch, repositoryName, { user: req.user });
         return res.json(responseUser(entity, req.user));
     } catch (e) { return sendError(res, e, 'Fallo al actualizar usuario'); }
@@ -168,7 +162,7 @@ router.post('/reset-password', authenticateToken, async (req, res) => {
         const target = await userFor(req.user, req.body.user_id, true);
         if (target.role === 'admin') throw error(403, 'El administrador está protegido');
         const temporary = randomBytes(12).toString('base64url');
-        await Repository.update(target.id, { password: await bcrypt.hash(temporary, 10), auth_version: (target.auth_version || 0) + 1 }, 'users', { user: req.user, description: 'reset password' });
+        await session.resetPassword(target, temporary, req.user);
         return res.json({ user_id: target.id, temporary_password: temporary, message: 'Contraseña restablecida' });
     } catch (e) { return sendError(res, e, 'Fallo al restablecer contraseña'); }
 });

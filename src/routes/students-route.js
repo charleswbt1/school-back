@@ -1,4 +1,5 @@
 const express = require('express');
+const { createHash } = require('node:crypto');
 const router = express.Router();
 const authenticateToken = require('../config/auth-middleware.js');
 const Utils = require('../config/utils.js');
@@ -154,9 +155,43 @@ const communityMonth = value => {
 };
 const communityName = user => [user?.first_name, user?.last_name, user?.second_last_name].filter(Boolean).join(' ').trim();
 const communityText = value => String(value ?? '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().trim();
-async function communityCourses(actor) {
-    const courses = await findCourses(actor);
-    return courses.filter(c => validId(c.id) && validId(c.team_id) && (isAdmin(actor) || actor.team_ids.includes(c.team_id)));
+const communityCourseFields = ['team_id', 'coordinator_id', 'name', 'year', 'month'];
+const communityNameFields = ['first_name', 'last_name', 'second_last_name'];
+async function communityCourses(actor, { team_id, coordinator_id, course_id } = {}) {
+    const filters = [];
+    if (team_id) ensureTeam(actor, team_id);
+    // Acotar la consulta de cursos en la base antes de cargar los metadatos.
+    if (team_id && isAdmin(actor)) filters.push(['team_id', '==', team_id]);
+    if (course_id) {
+        try {
+            const course = await courseFor(actor, course_id);
+            return (!team_id || course.team_id === team_id) && (!coordinator_id || course.coordinator_id === coordinator_id)
+                ? [course] : [];
+        } catch (e) {
+            if (e.status === 403 || e.status === 404) return [];
+            throw e;
+        }
+    }
+    if (coordinator_id && actor.scope !== 'coordinator') filters.push(['coordinator_id', '==', coordinator_id]);
+    if (coordinator_id && actor.scope === 'coordinator' && coordinator_id !== actor.id) return [];
+    const narrowedActor = team_id && !isAdmin(actor) ? { ...actor, team_ids: [team_id] } : actor;
+    const courses = await findCourses(narrowedActor, filters, communityCourseFields);
+    return courses.filter(c => validId(c.id) && validId(c.team_id) && (isAdmin(actor) || actor.team_ids.includes(c.team_id)) &&
+        (!team_id || c.team_id === team_id) && (!coordinator_id || c.coordinator_id === coordinator_id) && (!course_id || c.id === course_id));
+}
+const encodeCommunityCursor = (fingerprint, group, after) =>
+    Buffer.from(JSON.stringify({ v: 2, f: fingerprint, g: group, a: after })).toString('base64url');
+function decodeCommunityCursor(token, fingerprint, groupCount) {
+    if (token === undefined) return { g: 0, a: null };
+    let cursor;
+    try {
+        if (typeof token !== 'string' || token.length > 600 || !/^[A-Za-z0-9_-]+$/.test(token)) throw Error();
+        cursor = JSON.parse(Buffer.from(token, 'base64url').toString('utf8'));
+        if (!cursor || cursor.v !== 2 || !Number.isSafeInteger(cursor.g) || cursor.g < 0 ||
+            (cursor.a !== null && !validId(cursor.a))) throw Error();
+    } catch (_) { throw accessError(400, 'Página no válida. Actualiza la consulta.'); }
+    if (cursor.f !== fingerprint || cursor.g >= groupCount) throw accessError(409, 'Los cursos o filtros cambiaron. Actualiza la consulta.');
+    return cursor;
 }
 router.get('/community/options', authenticateToken, async (req, res) => {
     try {
@@ -164,8 +199,8 @@ router.get('/community/options', authenticateToken, async (req, res) => {
         const teamIds = [...new Set(courses.map(c => c.team_id))];
         const coordinatorIds = [...new Set(courses.map(c => c.coordinator_id).filter(validId))];
         const [teams, coordinators] = await Promise.all([
-            Repository.queryInChunks('teams', 'id', teamIds),
-            Repository.queryInChunks('users', 'id', coordinatorIds)
+            Repository.queryInChunks('teams', 'id', teamIds, [], ['name']),
+            Repository.queryInChunks('users', 'id', coordinatorIds, [], communityNameFields)
         ]);
         return res.json({
             teams: teams.map(t => ({ id: t.id, name: t.name || t.id })),
@@ -180,134 +215,139 @@ router.get('/community', authenticateToken, async (req, res) => {
         const { team_id, coordinator_id, course_id, year, month, state, after, q = '' } = req.query;
         const pageSize = Number(req.query.limit ?? 25);
         if (![25, 50, 100].includes(pageSize) || typeof q !== 'string' || q.length > 120 ||
-            [team_id, coordinator_id, course_id, after].some(v => v !== undefined && !validId(v)) ||
+            [team_id, coordinator_id, course_id].some(v => v !== undefined && !validId(v)) ||
             year !== undefined && (!/^\d{4}$/.test(String(year)) || typeof year !== 'string') ||
             month !== undefined && (typeof month !== 'string' || !communityMonth(month)) ||
             state !== undefined && !['active', 'inactive', 'pending', 'ended'].includes(state)) {
             throw accessError(400, 'Filtros o página no válidos');
         }
-        if (team_id) ensureTeam(actor, team_id);
-        const courses = (await communityCourses(actor)).filter(c =>
-            (!team_id || c.team_id === team_id) && (!coordinator_id || c.coordinator_id === coordinator_id) &&
-            (!course_id || c.id === course_id) && (!year || String(c.year) === year) && (!month || communityMonth(c.month) === communityMonth(month)));
+        const courses = (await communityCourses(actor, { team_id, coordinator_id, course_id })).filter(c =>
+            (!year || String(c.year) === year) && (!month || communityMonth(c.month) === communityMonth(month)));
         const byCourse = new Map(courses.map(c => [c.id, c]));
-        const ids = [...byCourse.keys()];
+        const ids = [...byCourse.keys()].sort();
         if (!ids.length) return res.json({ students: [], next: null, hasMore: false });
         const chunks = [];
         for (let i = 0; i < ids.length; i += 30) chunks.push(ids.slice(i, i + 30));
         const query = communityText(q);
-        // La búsqueda por nombre consulta un bloque acotado de inscripciones.
-        // Si no hay coincidencias, next permite continuar sin cargar toda la colección.
+        const fingerprint = createHash('sha256').update(JSON.stringify([actor.id, actor.scope, ids, state || '', query, pageSize])).digest('hex').slice(0, 32);
+        const cursor = decodeCommunityCursor(after, fingerprint, chunks.length);
+        let group = cursor.g, last = cursor.a;
         const scanSize = query ? Math.max(100, pageSize) : pageSize;
         const filters = state ? [['state', '==', state]] : [];
         if (actor.scope === 'self') filters.push(['user_id', '==', actor.id]);
         const fields = ['user_id', 'course_id', 'team_id', 'state'];
-        const compare = (a, b) => Buffer.compare(Buffer.from(a.id), Buffer.from(b.id));
-        const candidates = [];
-        // Evita un número ilimitado de consultas simultáneas.
-        for (let i = 0; i < chunks.length; i += 8) {
-            const batch = await Promise.all(chunks.slice(i, i + 8).map(chunk => Repository.queryPage(
-                'students', [['course_id', 'in', chunk], ...filters], scanSize + 1, after || null, fields)));
-            candidates.push(...batch.flat());
-        }
-        candidates.sort(compare);
-        const window = candidates.slice(0, scanSize);
-        const authorized = window.filter(s => {
-            const course = byCourse.get(s.course_id);
-            return course && s.team_id === course.team_id && validId(s.user_id) && (actor.scope !== 'self' || s.user_id === actor.id);
-        });
-        const users = await Repository.queryInChunks('users', 'id', authorized.map(s => s.user_id));
-        const usersMap = new Map(users.map(u => [u.id, u]));
-        const result = [];
-        let last = null, consumed = 0;
-        for (const student of window) {
-            last = student.id; consumed++;
+        const result = [], usersMap = new Map();
+        let scanned = 0, queries = 0;
+        const authorized = student => {
             const course = byCourse.get(student.course_id);
-            if (!course || student.team_id !== course.team_id || !validId(student.user_id) || actor.scope === 'self' && student.user_id !== actor.id) continue;
-            const user = usersMap.get(student.user_id);
-            // La inscripción autoriza la consulta del nombre, no los permisos ni credenciales de la cuenta.
-            const name = communityName(user) || 'Sin nombre';
-            if (query && !communityText(name).includes(query)) continue;
-            result.push({
-                id: student.id, course_id: course.id, team_id: course.team_id, coordinator_id: course.coordinator_id,
-                name, course_name: course.name, state: student.state, year: course.year, month: communityMonth(course.month)
-            });
-            if (result.length === pageSize) break;
+            return course && student.team_id === course.team_id && validId(student.user_id) &&
+                (actor.scope !== 'self' || student.user_id === actor.id);
+        };
+        // Orden estable: grupos de hasta 30 cursos ordenados por ID, y dentro
+        // de cada grupo por ID de inscripción. No reconsultar grupos ya recorridos.
+        // Se limita el trabajo incluso cuando la búsqueda no tiene coincidencias.
+        while (group < chunks.length && result.length < pageSize && scanned < scanSize && queries < 8) {
+            const remaining = scanSize - scanned;
+            const chunk = chunks[group];
+            const lookup = chunk.length === 1 ? ['course_id', '==', chunk[0]] : ['course_id', 'in', chunk];
+            const candidates = await Repository.queryPage('students', [lookup, ...filters], remaining + 1, last, fields);
+            queries++;
+            const window = candidates.slice(0, remaining);
+            const missingUsers = [...new Set(window.filter(authorized).map(s => s.user_id))].filter(id => !usersMap.has(id));
+            if (missingUsers.length) {
+                const users = await Repository.queryInChunks('users', 'id', missingUsers, [], communityNameFields);
+                // Recordar también referencias inexistentes, solo durante la misma solicitud.
+                for (const id of missingUsers) usersMap.set(id, null);
+                for (const user of users) usersMap.set(user.id, user);
+            }
+            let consumed = 0;
+            for (const student of window) {
+                last = student.id;
+                consumed++;
+                scanned++;
+                if (!authorized(student)) continue;
+                const course = byCourse.get(student.course_id);
+                const name = communityName(usersMap.get(student.user_id)) || 'Sin nombre';
+                if (query && !communityText(name).includes(query)) continue;
+                result.push({
+                    id: student.id, course_id: course.id, team_id: course.team_id, coordinator_id: course.coordinator_id,
+                    name, course_name: course.name, state: student.state, year: course.year, month: communityMonth(course.month)
+                });
+                if (result.length === pageSize) break;
+            }
+            if (consumed === candidates.length) {
+                // Grupo agotado, incluida una consulta vacía.
+                group++;
+                last = null;
+            }
+            // Si hubo un registro de anticipación o no se consumió toda la ventana,
+            // el cursor permanece en el mismo grupo justo después del último consumido.
         }
-        const hasMore = !!last && consumed < candidates.length;
-        return res.json({ students: result, next: hasMore ? last : null, hasMore });
+        const hasMore = group < chunks.length;
+        return res.json({ students: result, next: hasMore ? encodeCommunityCursor(fingerprint, group, last) : null, hasMore });
     } catch (e) { return sendError(res, e, 'Fallo al consultar la comunidad estudiantil'); }
 });
 
+// Reutilizar el perfil de un usuario que tiene más de una inscripción, en lugar
+// de leer su documento una vez por cada fila.
+async function studentUsers(entities, fields) {
+    const ids = [...new Set(entities.map(e => e.user_id).filter(validId))];
+    const users = await Repository.queryInChunks('users', 'id', ids, [], fields);
+    return new Map(users.map(u => [u.id, u]));
+}
+
 router.get('/data', authenticateToken, async (req, res) => {
     try {
-        const userId = req.user.id;
-        const scope = req.user.scope;
+        const actor = req.user;
+        const scope = actor.scope;
         const courseId = req.query.course_id;
+        const canReadPayments = hasPermission(actor, 'payments.read');
+        const fields = ['user_id', 'team_id', 'coordinator_id', 'course_name', 'course_id', 'state', 'notes', 'adviser_id', 'date_init'];
+        if (canReadPayments) fields.push('payments');
+        let modulesTotal = 0, contentId = '', entities = [];
 
-        let modulesTotal = 0;
-        let contentId = '';
-
-        const filters = [];
-        let entities = [];
-
-        if (scope === 'adviser') {
-            const today = new Date().toISOString().split('T')[0];
-            const coursesAvaliables = await Repository.query('courses', [
-                ['state', '==', 'active'],
-                ['date_init', '>=', today]
-            ]);
-            const courses = coursesAvaliables.filter(course => course.adviser_id === userId && req.user.team_ids.includes(course.team_id));
-            for (const course of courses) {
-                const students = await Repository.query(repositoryName, [
-                    ['course_id', '==', course.id]
-                ]);
-                entities.push(
-                    ...students.map(student => ({
-                        ...student,
-                        date_init: course.date_init
-                    }))
-                );
-            }
-        }
-        if (scope === 'coordinator') {
-            filters.push(['coordinator_id', '==', userId]);
-            entities = await findStudents(req.user, filters);
-        }
-        if (!courseId && scope !== 'adviser' && scope !== 'coordinator') entities = await findStudents(req.user);
         if (courseId) {
-            filters.push(['course_id', '==', courseId]);
-            filters.push(['state', '==', 'active']);
-
-            const course = await courseFor(req.user, courseId);
+            // No consultar toda la población antes de aplicar el filtro por curso.
+            const course = await courseFor(actor, courseId);
             const content = await Repository.getById(course.content_id, 'contents');
             modulesTotal = content.modules.length;
             contentId = course.content_id;
-            entities = await findStudents(req.user, filters);
+            const filters = [['course_id', '==', courseId], ['state', '==', 'active']];
+            if (!isAdmin(actor) && scope === 'self') filters.push(['user_id', '==', actor.id]);
+            entities = (await Repository.query(repositoryName, filters, null, null, fields)).filter(entity =>
+                isAdmin(actor) || (entity.team_id === course.team_id && (scope !== 'coordinator' || entity.coordinator_id === actor.id)));
+        } else if (scope === 'adviser') {
+            const today = new Date().toISOString().split('T')[0];
+            const courses = (await findCourses(actor, [['state', '==', 'active']], ['team_id', 'date_init']))
+                .filter(course => typeof course.date_init === 'string' && course.date_init >= today);
+            const courseMap = new Map(courses.map(c => [c.id, c]));
+            entities = (await Repository.queryInChunks(repositoryName, 'course_id', courses.map(c => c.id), [], fields))
+                .filter(student => courseMap.get(student.course_id)?.team_id === student.team_id)
+                .map(student => ({ ...student, date_init: courseMap.get(student.course_id).date_init }));
+        } else {
+            entities = await findStudents(actor, [], fields);
         }
-
-        const response = await Promise.all(
-            entities.map(async entity => {
-                const user = await Repository.getById(entity.user_id, 'users');
-                return {
-                    id: entity.id,
-                    user_id: entity.user_id,
-                    curp: user?.curp,
-                    name: user?.first_name + ' ' + user?.last_name + ' ' + user?.second_last_name,
-                    course_name: entity.course_name,
-                    course_id: entity.course_id,
-                    phone: user?.phone,
-                    state: entity.state,
-                    modulesTotal: modulesTotal,
-                    notes: entity.notes,
-                    content_id: contentId,
-                    total_paid: hasPermission(req.user, 'payments.read') ? (entity.payments || []).reduce((sum, payment) => sum + Number(payment.amount || 0), 0) : 0,
-                    adviser_id: entity.adviser_id,
-                    date_init: entity.date_init,
-                    payments: hasPermission(req.user, 'payments.read') ? entity.payments : []
-                };
-            }
-            ));
+        const users = await studentUsers(entities, [...communityNameFields, 'curp', 'phone']);
+        const response = entities.map(entity => {
+            const user = users.get(entity.user_id);
+            return {
+                id: entity.id,
+                user_id: entity.user_id,
+                curp: user?.curp,
+                name: communityName(user) || 'Sin nombre',
+                course_name: entity.course_name,
+                course_id: entity.course_id,
+                phone: user?.phone,
+                state: entity.state,
+                modulesTotal,
+                notes: entity.notes,
+                content_id: contentId,
+                total_paid: canReadPayments ? (entity.payments || []).reduce((sum, payment) => sum + Number(payment.amount || 0), 0) : 0,
+                adviser_id: entity.adviser_id,
+                date_init: entity.date_init,
+                payments: canReadPayments ? entity.payments : []
+            };
+        });
         res.status(200).json(response);
     } catch (error) {
         return sendError(res, error, 'Fallo al consultar los datos del alumno');
@@ -546,34 +586,33 @@ router.get('/control', authenticateToken, async (req, res) => {
     try {
         const courseId = req.query.course_id;
         const course = await courseFor(req.user, courseId);
-        var entities = await Repository.query(
-            'students',
-            [
-                ['course_id', '==', courseId]
-            ]
-        );
-
-        const students = await Promise.all(
-            entities.map(async entity => {
-                const user = await Repository.getById(entity.user_id, 'users');
-                return {
-                    id: entity.id,
-                    user_id: user?.id,
-                    curp: user?.curp,
-                    name: user?.first_name + ' ' + user?.last_name + ' ' + user?.second_last_name,
-                    first_name: user?.first_name,
-                    last_name: user?.last_name,
-                    second_last_name: user?.second_last_name,
-                    phone: user?.phone,
-                    nick_name: user?.nick_name,
-                    state: entity?.state,
-                    school_id: entity.school_id,
-                    adviser_id: entity.adviser_id,
-                    payments: hasPermission(req.user, 'payments.read') ? entity.payments || [] : [],
-                    documents: entity.documents || []
-                };
-            }
-            ));
+        const actor = req.user;
+        const canReadPayments = hasPermission(actor, 'payments.read');
+        const filters = [['course_id', '==', courseId]];
+        if (!isAdmin(actor) && actor.scope === 'self') filters.push(['user_id', '==', actor.id]);
+        const fields = ['user_id', 'team_id', 'state', 'school_id', 'adviser_id', 'documents'];
+        if (canReadPayments) fields.push('payments');
+        const entities = (await Repository.query(repositoryName, filters, null, null, fields)).filter(entity => isAdmin(actor) || entity.team_id === course.team_id);
+        const users = await studentUsers(entities, [...communityNameFields, 'curp', 'phone', 'nick_name']);
+        const students = entities.map(entity => {
+            const user = users.get(entity.user_id);
+            return {
+                id: entity.id,
+                user_id: user?.id,
+                curp: user?.curp,
+                name: communityName(user) || 'Sin nombre',
+                first_name: user?.first_name,
+                last_name: user?.last_name,
+                second_last_name: user?.second_last_name,
+                phone: user?.phone,
+                nick_name: user?.nick_name,
+                state: entity.state,
+                school_id: entity.school_id,
+                adviser_id: entity.adviser_id,
+                payments: canReadPayments ? entity.payments || [] : [],
+                documents: entity.documents || []
+            };
+        });
         const response = {
             course_name: course.name,
             date_init: course.date_init,

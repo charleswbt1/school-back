@@ -13,7 +13,7 @@ const policies = {
     'PATCH roles': 'admin',
     'GET roles/catalog': 'admin',
     'GET roles/assignable': 'users.create',
-    'GET auth/session': null, 'POST auth/password': 'profile.password',
+    'GET auth/session': null, 'POST auth/logout-all': null, 'POST auth/password': 'profile.password',
     'GET teams': 'teams.read', 'POST teams': 'teams.create', 'PATCH teams': 'teams.update',
     'GET courses': 'courses.read', 'POST courses': 'courses.create', 'PATCH courses': 'courses.update', 'DELETE courses': 'courses.delete',
     'GET courses/student': 'students.own_courses', 'PATCH courses/change': 'courses.transfer',

@@ -61,24 +61,50 @@ async function studentFor(actor, id) {
     if (actor.scope === 'self' && student.user_id !== actor.id) throw error(403, 'No tienes acceso al alumno');
     return student;
 }
-async function findCourses(actor, filters = []) {
-    if (isAdmin(actor)) return Repository.query('courses', filters);
+async function findCourses(actor, filters = [], fields = []) {
+    if (isAdmin(actor)) return Repository.query('courses', filters, null, null, fields);
     if (actor.scope === 'self') {
-        const students = await Repository.query('students', [['user_id', '==', actor.id]]);
-        const courses = await Repository.queryInChunks('courses', 'id', students.map(s => s.course_id), filters);
+        const students = await Repository.query('students', [['user_id', '==', actor.id]], null, null, ['course_id']);
+        const projection = fields.length ? [...new Set([...fields, 'team_id'])] : [];
+        const courses = await Repository.queryInChunks('courses', 'id', students.map(s => s.course_id), filters, projection);
         return courses.filter(c => canTeam(actor, c.team_id));
     }
     const field = { coordinator: 'coordinator_id', teacher: 'teacher_id', adviser: 'adviser_id' }[actor.scope];
     if (field) filters = [...filters, [field, '==', actor.id]];
-    return Repository.queryInChunks('courses', 'team_id', actor.team_ids, filters);
+    return Repository.queryInChunks('courses', 'team_id', actor.team_ids, filters, fields);
 }
-async function findStudents(actor, filters = []) {
-    if (isAdmin(actor)) return Repository.query('students', filters);
-    if (actor.scope === 'team') return Repository.queryInChunks('students', 'team_id', actor.team_ids, filters);
-    if (actor.scope === 'self') return Repository.queryInChunks('students', 'team_id', actor.team_ids, [...filters, ['user_id', '==', actor.id]]);
-    if (actor.scope === 'coordinator') return Repository.queryInChunks('students', 'team_id', actor.team_ids, [...filters, ['coordinator_id', '==', actor.id]]);
-    const courses = await findCourses(actor);
-    return Repository.queryInChunks('students', 'course_id', courses.map(c => c.id), filters);
+// Una sola dimensión "in" por consulta. Elige la estrategia con menos consultas
+// sin leer usuarios de equipos ajenos ni cuentas de roles que no se solicitaron.
+async function findUsersByRoles(actor, roleIds, filters = [], fields = [], teamId = null) {
+    const roles = uniqueIds(roleIds).filter(id => isAdmin(actor) || id !== 'admin');
+    if (teamId) ensureTeam(actor, teamId);
+    if (!roles.length) return [];
+    if (isAdmin(actor)) {
+        const scoped = teamId ? [...filters, ['team_id', '==', teamId]] : filters;
+        return Repository.queryInChunks('users', 'role', roles, scoped, fields);
+    }
+    const teams = teamId ? [teamId] : uniqueIds(actor.team_ids);
+    if (!teams.length) return [];
+    const byTeam = teams.length * Math.ceil(roles.length / 30) <= roles.length * Math.ceil(teams.length / 30);
+    const keys = byTeam ? teams : roles;
+    const rows = [];
+    // Un grupo a la vez: queryInChunks ya limita su propia concurrencia.
+    for (const key of keys) {
+        const result = byTeam
+            ? await Repository.queryInChunks('users', 'role', roles, [...filters, ['team_id', '==', key]], fields)
+            : await Repository.queryInChunks('users', 'team_id', teams, [...filters, ['role', '==', key]], fields);
+        for (const user of result) rows.push(user);
+    }
+    return rows;
+}
+
+async function findStudents(actor, filters = [], fields = []) {
+    if (isAdmin(actor)) return Repository.query('students', filters, null, null, fields);
+    if (actor.scope === 'team') return Repository.queryInChunks('students', 'team_id', actor.team_ids, filters, fields);
+    if (actor.scope === 'self') return Repository.queryInChunks('students', 'team_id', actor.team_ids, [...filters, ['user_id', '==', actor.id]], fields);
+    if (actor.scope === 'coordinator') return Repository.queryInChunks('students', 'team_id', actor.team_ids, [...filters, ['coordinator_id', '==', actor.id]], fields);
+    const courses = await findCourses(actor, [], ['team_id']);
+    return Repository.queryInChunks('students', 'course_id', courses.map(c => c.id), filters, fields);
 }
 async function userFor(actor, id, manage = false) {
     const target = await record('users', id);
@@ -98,4 +124,4 @@ function publicUser(user) {
     const fields = ['id', 'nick_name', 'role', 'first_name', 'last_name', 'second_last_name', 'curp', 'phone', 'email', 'image', 'state', 'team_id', 'createdAt', 'updatedAt'];
     return Object.fromEntries(fields.filter(k => user[k] !== undefined).map(k => [k, user[k]]));
 }
-module.exports = { validId, uniqueIds, isAdmin, canTeam, ensureTeam, hasPermission, ensurePermission, loadActor, error, sendError, record, canCourse, courseFor, studentFor, findCourses, findStudents, userFor, publicUser };
+module.exports = { validId, uniqueIds, isAdmin, canTeam, ensureTeam, hasPermission, ensurePermission, loadActor, error, sendError, record, canCourse, courseFor, studentFor, findCourses, findUsersByRoles, findStudents, userFor, publicUser };
