@@ -52,6 +52,17 @@ class Repository {
         }
     }
 
+    // Cursor estable por ID del documento. No usa offset ni lee páginas previas.
+    async queryPage(collectionName, filters, limit, after = null, fields = []) {
+        let ref = this.getCollection(collectionName);
+        for (const [field, op, value] of filters) ref = ref.where(field, op, value);
+        ref = ref.orderBy(admin.firestore.FieldPath.documentId());
+        if (after) ref = ref.startAfter(after);
+        if (fields.length) ref = ref.select(...fields);
+        const snapshot = await ref.limit(limit).get();
+        return snapshot.docs.map(doc => ({ ...doc.data(), id: doc.id }));
+    }
+
     async queryInChunks(collectionName, field, values = [], filters = []) {
         try {
             const uniqueValues = [...new Set(values)].filter(

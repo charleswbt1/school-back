@@ -89,6 +89,45 @@ router.get('', authenticateToken, async (req, res) => {
         return res.json(data.map(u => responseUser(u, req.user)));
     } catch (e) { return sendError(res, e, 'Fallo al consultar usuario'); }
 });
+// El directorio institucional excluye cuentas de alcance personal.
+router.get('/directory', authenticateToken, async (req, res) => {
+    try {
+        const actor = req.user;
+        if (actor.scope === 'self') throw error(403, 'No puedes consultar otros usuarios');
+        const { team_id, role, state } = req.query;
+        if (team_id !== undefined) {
+            if (!validId(team_id)) throw error(400, 'Equipo no válido');
+            ensureTeam(actor, team_id);
+        }
+        if (role !== undefined && !validId(role)) throw error(400, 'Rol no válido');
+        if (state !== undefined && !['active', 'inactive'].includes(state)) throw error(400, 'Estado no válido');
+        const [catalog, teams] = await Promise.all([
+            Repository.query('roles'),
+            isAdmin(actor) ? Repository.query('teams') : Repository.queryInChunks('teams', 'id', actor.team_ids)
+        ]);
+        const roles = catalog.filter(r => validId(r.id) && r.id !== 'admin' && scopes.includes(r.scope) && r.scope !== 'self')
+            .map(r => ({ id: r.id, name: r.name || r.id, scope: r.scope }));
+        if (isAdmin(actor)) roles.push({ id: 'admin', name: 'Administrador', scope: 'global' });
+        const ids = roles.filter(r => !role || r.id === role).map(r => r.id);
+        const filters = state ? [['state', '==', state]] : [];
+        let users = [];
+        if (isAdmin(actor)) {
+            if (team_id) filters.push(['team_id', '==', team_id]);
+            users = await Repository.queryInChunks('users', 'role', ids, filters);
+        } else {
+            for (const roleId of ids) {
+                users.push(...await Repository.queryInChunks('users', 'team_id', team_id ? [team_id] : actor.team_ids,
+                    [...filters, ['role', '==', roleId]]));
+            }
+        }
+        return res.json({
+            users: users.filter(u => ids.includes(u.role) && (isAdmin(actor) || actor.team_ids.includes(u.team_id)) && (!team_id || u.team_id === team_id))
+                .map(u => responseUser(u, actor)),
+            roles,
+            teams: teams.filter(t => isAdmin(actor) || actor.team_ids.includes(t.id)).map(t => ({ id: t.id, name: t.name || t.id }))
+        });
+    } catch (e) { return sendError(res, e, 'Fallo al consultar el directorio institucional'); }
+});
 router.patch('', authenticateToken, async (req, res) => {
     try {
         const id = req.query.id;

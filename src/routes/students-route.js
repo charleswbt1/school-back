@@ -14,7 +14,7 @@ function requireStudentPath(url, student, kind) {
     if (!path.startsWith(prefix) || kind === 'payment' && !path.startsWith(prefix + 'payment/')) throw accessError(403, 'Archivo de otro alumno');
     return path;
 }
-const { courseFor, studentFor, findStudents, findCourses, record, ensureTeam, isAdmin, hasPermission, error: accessError, sendError } = require('../security/access');
+const { validId, courseFor, studentFor, findStudents, findCourses, record, ensureTeam, isAdmin, hasPermission, error: accessError, sendError } = require('../security/access');
 
 
 router.post('', authenticateToken, async (req, res) => {
@@ -144,6 +144,101 @@ router.get('/courses', authenticateToken, async (req, res) => {
         return sendError(res, error, 'Fallo al consultar los cursos del alumno');
     }
 });
+// Comunidad: únicamente datos necesarios para el directorio, sin pagos ni documentos.
+const communityMonths = ['ENERO', 'FEBRERO', 'MARZO', 'ABRIL', 'MAYO', 'JUNIO', 'JULIO', 'AGOSTO', 'SEPTIEMBRE', 'OCTUBRE', 'NOVIEMBRE', 'DICIEMBRE'];
+const communityMonth = value => {
+    const text = String(value ?? '').trim().toUpperCase();
+    const index = communityMonths.indexOf(text);
+    const n = Number(text);
+    return index >= 0 ? index + 1 : Number.isInteger(n) && n >= 1 && n <= 12 ? n : null;
+};
+const communityName = user => [user?.first_name, user?.last_name, user?.second_last_name].filter(Boolean).join(' ').trim();
+const communityText = value => String(value ?? '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().trim();
+async function communityCourses(actor) {
+    const courses = await findCourses(actor);
+    return courses.filter(c => validId(c.id) && validId(c.team_id) && (isAdmin(actor) || actor.team_ids.includes(c.team_id)));
+}
+router.get('/community/options', authenticateToken, async (req, res) => {
+    try {
+        const courses = await communityCourses(req.user);
+        const teamIds = [...new Set(courses.map(c => c.team_id))];
+        const coordinatorIds = [...new Set(courses.map(c => c.coordinator_id).filter(validId))];
+        const [teams, coordinators] = await Promise.all([
+            Repository.queryInChunks('teams', 'id', teamIds),
+            Repository.queryInChunks('users', 'id', coordinatorIds)
+        ]);
+        return res.json({
+            teams: teams.map(t => ({ id: t.id, name: t.name || t.id })),
+            coordinators: coordinators.map(u => ({ id: u.id, name: communityName(u) || u.id })),
+            courses: courses.map(c => ({ id: c.id, name: c.name || c.id, team_id: c.team_id, coordinator_id: c.coordinator_id, year: String(c.year ?? ''), month: communityMonth(c.month) }))
+        });
+    } catch (e) { return sendError(res, e, 'Fallo al consultar los filtros de comunidad'); }
+});
+router.get('/community', authenticateToken, async (req, res) => {
+    try {
+        const actor = req.user;
+        const { team_id, coordinator_id, course_id, year, month, state, after, q = '' } = req.query;
+        const pageSize = Number(req.query.limit ?? 25);
+        if (![25, 50, 100].includes(pageSize) || typeof q !== 'string' || q.length > 120 ||
+            [team_id, coordinator_id, course_id, after].some(v => v !== undefined && !validId(v)) ||
+            year !== undefined && (!/^\d{4}$/.test(String(year)) || typeof year !== 'string') ||
+            month !== undefined && (typeof month !== 'string' || !communityMonth(month)) ||
+            state !== undefined && !['active', 'inactive', 'pending', 'ended'].includes(state)) {
+            throw accessError(400, 'Filtros o página no válidos');
+        }
+        if (team_id) ensureTeam(actor, team_id);
+        const courses = (await communityCourses(actor)).filter(c =>
+            (!team_id || c.team_id === team_id) && (!coordinator_id || c.coordinator_id === coordinator_id) &&
+            (!course_id || c.id === course_id) && (!year || String(c.year) === year) && (!month || communityMonth(c.month) === communityMonth(month)));
+        const byCourse = new Map(courses.map(c => [c.id, c]));
+        const ids = [...byCourse.keys()];
+        if (!ids.length) return res.json({ students: [], next: null, hasMore: false });
+        const chunks = [];
+        for (let i = 0; i < ids.length; i += 30) chunks.push(ids.slice(i, i + 30));
+        const query = communityText(q);
+        // La búsqueda por nombre consulta un bloque acotado de inscripciones.
+        // Si no hay coincidencias, next permite continuar sin cargar toda la colección.
+        const scanSize = query ? Math.max(100, pageSize) : pageSize;
+        const filters = state ? [['state', '==', state]] : [];
+        if (actor.scope === 'self') filters.push(['user_id', '==', actor.id]);
+        const fields = ['user_id', 'course_id', 'team_id', 'state'];
+        const compare = (a, b) => Buffer.compare(Buffer.from(a.id), Buffer.from(b.id));
+        const candidates = [];
+        // Evita un número ilimitado de consultas simultáneas.
+        for (let i = 0; i < chunks.length; i += 8) {
+            const batch = await Promise.all(chunks.slice(i, i + 8).map(chunk => Repository.queryPage(
+                'students', [['course_id', 'in', chunk], ...filters], scanSize + 1, after || null, fields)));
+            candidates.push(...batch.flat());
+        }
+        candidates.sort(compare);
+        const window = candidates.slice(0, scanSize);
+        const authorized = window.filter(s => {
+            const course = byCourse.get(s.course_id);
+            return course && s.team_id === course.team_id && validId(s.user_id) && (actor.scope !== 'self' || s.user_id === actor.id);
+        });
+        const users = await Repository.queryInChunks('users', 'id', authorized.map(s => s.user_id));
+        const usersMap = new Map(users.map(u => [u.id, u]));
+        const result = [];
+        let last = null, consumed = 0;
+        for (const student of window) {
+            last = student.id; consumed++;
+            const course = byCourse.get(student.course_id);
+            if (!course || student.team_id !== course.team_id || !validId(student.user_id) || actor.scope === 'self' && student.user_id !== actor.id) continue;
+            const user = usersMap.get(student.user_id);
+            // La inscripción autoriza la consulta del nombre, no los permisos ni credenciales de la cuenta.
+            const name = communityName(user) || 'Sin nombre';
+            if (query && !communityText(name).includes(query)) continue;
+            result.push({
+                id: student.id, course_id: course.id, team_id: course.team_id, coordinator_id: course.coordinator_id,
+                name, course_name: course.name, state: student.state, year: course.year, month: communityMonth(course.month)
+            });
+            if (result.length === pageSize) break;
+        }
+        const hasMore = !!last && consumed < candidates.length;
+        return res.json({ students: result, next: hasMore ? last : null, hasMore });
+    } catch (e) { return sendError(res, e, 'Fallo al consultar la comunidad estudiantil'); }
+});
+
 router.get('/data', authenticateToken, async (req, res) => {
     try {
         const userId = req.user.id;

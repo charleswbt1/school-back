@@ -1,7 +1,8 @@
 // Todas las rutas autenticadas se resuelven por método y ruta, no por rol.
 const policies = {
     'POST users': 'users.create',
-    'GET users': req => req.query.all === 'true' || Object.hasOwn(req.query,'scope') || req.query.role || req.query.state || req.query.id && req.query.id !== req.user.id ? 'users.read' : 'profile.read',
+    'GET users': req => req.query.all === 'true' || Object.hasOwn(req.query, 'scope') || req.query.role || req.query.state || req.query.id && req.query.id !== req.user.id ? 'users.read' : 'profile.read',
+    'GET users/directory': 'users.read',
     'PATCH users': req => req.query.id === req.user.id ? 'profile.update' : 'users.update',
     'POST users/password': 'profile.password',
     'POST users/reset-password': 'users.reset_password',
@@ -17,6 +18,8 @@ const policies = {
     'GET courses': 'courses.read', 'POST courses': 'courses.create', 'PATCH courses': 'courses.update', 'DELETE courses': 'courses.delete',
     'GET courses/student': 'students.own_courses', 'PATCH courses/change': 'courses.transfer',
     'GET students': 'students.read', 'POST students': 'students.create', 'PATCH students': 'students.update', 'DELETE students': 'students.delete',
+    'GET students/community': req => req.user.permissions.includes('students.data') ? 'students.data' : 'students.control',
+    'GET students/community/options': req => req.user.permissions.includes('students.data') ? 'students.data' : 'students.control',
     'GET students/courses': 'students.own_courses', 'GET students/data': 'students.data', 'GET students/control': 'students.control',
     'POST students/bill': 'payments.create', 'DELETE students/bill': 'payments.delete',
     'POST students/document': 'documents.create', 'DELETE students/document': 'documents.delete',
@@ -39,7 +42,7 @@ function permissionFor(req) {
     const base = req.baseUrl.replace(/^\/api\//, '').replace(/\/$/, '');
     const suffix = req.route.path === '/' ? '' : req.route.path;
     const key = method + ' ' + base + suffix;
-    if (!Object.hasOwn(policies,key)) return undefined;
+    if (!Object.hasOwn(policies, key)) return undefined;
     const value = policies[key];
     return typeof value === 'function' ? value(req) : value;
 }

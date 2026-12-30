@@ -21,57 +21,44 @@ router.get('/dashboard', authenticateToken, async (req, res) => {
         }
         const isHistoricalPeriod = selectedPeriod < getCurrentPeriod();
 
-        // El alcance configura qué cursos participan, no el nombre del rol.
+        // Respeta el alcance efectivo: equipo principal + equipos adicionales.
+        // El equipo del curso es la pertenencia institucional del registro.
         const allCourses = await findCourses(req.user);
-        const teamIdsFromCourses = [...new Set(allCourses.map(c => c.team_id).filter(Boolean))];
-        const coordinatorIds = [...new Set(allCourses.map(c => c.coordinator_id).filter(Boolean))];
-        const [teams, coordinators] = await Promise.all([
-            isAdmin(req.user) ? Repository.query('teams') : Repository.queryInChunks('teams', 'id', teamIdsFromCourses),
-            Repository.queryInChunks('users', 'id', coordinatorIds)
-        ]);
-
-        // EXCLUIR CURSOS FUTUROS
         const courses = allCourses.filter(course => {
             const coursePeriod = getPeriod(course.year, course.month);
             return coursePeriod === null || coursePeriod <= selectedPeriod;
         });
-        const courseIds = courses.map(course => course.id);
-
-        // CONSULTAR ESTUDIANTES
-        const students = courseIds.length
-            ? await Repository.queryInChunks('students', 'course_id', courseIds)
-            : [];
-
-        // AGRUPAR INFORMACIÓN
-        const coordinatorsMap = groupBy(coordinators, 'team_id');
-        const coursesMap = groupBy(courses, 'coordinator_id');
-        const studentsMap = groupBy(students, 'course_id');
-
-        // DASHBOARD
-        const dashboard = teams.map(team => {
-            const teamCoordinators = coordinatorsMap.get(team.id) || [];
+        const teamIds = req.user.scope === 'team'
+            ? req.user.team_ids
+            : [...new Set(allCourses.map(c => c.team_id).filter(Boolean))];
+        const coordinatorIds = [...new Set(courses.map(c => c.coordinator_id).filter(Boolean))];
+        const courseIds = courses.map(c => c.id);
+        const [teams, coordinators, students] = await Promise.all([
+            isAdmin(req.user) ? Repository.query('teams') : Repository.queryInChunks('teams', 'id', teamIds),
+            Repository.queryInChunks('users', 'id', coordinatorIds),
+            Repository.queryInChunks('students', 'course_id', courseIds)
+        ]);
+        const coordinatorMap = new Map(coordinators.map(c => [c.id, c]));
+        const coursesByTeam = groupBy(courses, 'team_id');
+        const studentsByCourse = groupBy(students, 'course_id');
+        const dashboard = teams.filter(team => isAdmin(req.user) || teamIds.includes(team.id)).map(team => {
+            const coordinatorsByCourse = groupBy(coursesByTeam.get(team.id) || [], 'coordinator_id');
             return {
                 team_id: team.id,
                 team_name: team.name,
                 team_logo: team.logo || null,
                 team_state: team.state,
-                coordinators: teamCoordinators.map(coordinator => {
-                    const coordinatorCourses = coursesMap.get(coordinator.id) || [];
+                coordinators: [...coordinatorsByCourse].map(([coordinatorId, coordinatorCourses]) => {
+                    const coordinator = coordinatorMap.get(coordinatorId);
                     return {
-                        coordinator_id: coordinator.id,
-                        coordinator_name: fullName(coordinator),
-                        coordinator_state: coordinator.state,
+                        coordinator_id: coordinatorId,
+                        coordinator_name: coordinator ? fullName(coordinator) : 'Sin coordinador',
+                        coordinator_state: coordinator?.state ?? null,
                         courses: coordinatorCourses.map(course => {
-                            const courseStudents = (
-                                studentsMap.get(course.id) || []
-                            ).filter(student =>
-                                student.coordinator_id === coordinator.id
-                            );
-                            const metrics = calculateMetrics(
-                                courseStudents,
-                                selectedYear,
-                                selectedMonth,
-                                isHistoricalPeriod
+                            const courseStudents = (studentsByCourse.get(course.id) || []).filter(student =>
+                                student.team_id === course.team_id &&
+                                student.coordinator_id === course.coordinator_id &&
+                                (req.user.scope !== 'self' || student.user_id === req.user.id)
                             );
                             return {
                                 course_id: course.id,
@@ -79,7 +66,7 @@ router.get('/dashboard', authenticateToken, async (req, res) => {
                                 status: course.state,
                                 year: course.year,
                                 month: course.month,
-                                ...metrics
+                                ...calculateMetrics(courseStudents, selectedYear, selectedMonth, isHistoricalPeriod)
                             };
                         })
                     };
